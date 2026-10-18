@@ -1,0 +1,410 @@
+package com.ridelink.service
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.location.LocationManager
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.IBinder
+import android.provider.ContactsContract
+import android.speech.tts.TextToSpeech
+import android.telephony.TelephonyManager
+import com.ridelink.MainActivity
+import com.ridelink.R
+import com.ridelink.ble.ClusterLink
+import com.ridelink.data.Prefs
+import com.ridelink.data.RideStore
+import com.ridelink.data.Trip
+import com.ridelink.data.TripLog
+import com.ridelink.protocol.Model
+import com.ridelink.protocol.Protocol
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.Calendar
+import java.util.Locale
+
+/** Owns the cluster connection for as long as the user wants to be connected. */
+class RideService : Service(), ClusterLink.Listener {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private lateinit var prefs: Prefs
+    private lateinit var trips: TripLog
+    private var link: ClusterLink? = null
+    private var model = Model.UNKNOWN
+    private var heartbeat: Job? = null
+    private var navJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var attempt = 0
+    private var stopping = false
+    private var tts: TextToSpeech? = null
+    private var lowFuelWarned = false
+    private var serviceWarned = false
+    private var lastConsumption: Int? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = Prefs(this)
+        trips = TripLog(this)
+        createChannels()
+        registerReceiver(callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
+        scope.launch { RideStore.phoneEvents.collect(::forward) }
+        scope.launch {
+            RideStore.navigation.collect { nav -> onNavigation(nav) }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopping = true
+            shutdown()
+            // stopSelf(startId) is a no-op if a newer start is already queued, so stop→start can't race.
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        startForeground(1, ongoing("Connecting…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        stopping = false
+        if (intent?.action == ACTION_RECONNECT) {
+            reconnectJob?.cancel()
+            heartbeat?.cancel()
+            link?.close()
+            link = null
+            attempt = 0
+        }
+        if (link == null) connect()
+        return START_STICKY
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connect() {
+        val address = prefs.deviceAddress ?: run { stopSelf(); return }
+        val name = prefs.deviceName ?: address
+        model = Model.fromBleName(prefs.deviceName)
+        RideStore.setModel(model)
+        val adapter = getSystemService(BluetoothManager::class.java).adapter
+        if (adapter?.isEnabled != true) {
+            scheduleReconnect(name)
+            return
+        }
+        RideStore.setLink(if (attempt == 0) RideStore.Link.Connecting(name) else RideStore.Link.Reconnecting(name, attempt))
+        link = ClusterLink(this, adapter.getRemoteDevice(address), this).also { it.connect() }
+    }
+
+    private fun scheduleReconnect(name: String) {
+        if (stopping) return
+        attempt++
+        RideStore.setLink(RideStore.Link.Reconnecting(name, attempt))
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay((attempt * 2000L).coerceAtMost(30_000L))
+            connect()
+        }
+    }
+
+    // ------------------------------------------------------------ ClusterLink.Listener
+
+    override fun onReady() {
+        attempt = 0
+        val name = prefs.deviceName ?: "Cluster"
+        RideStore.setLink(RideStore.Link.Connected(name))
+        notifyOngoing("Connected to ${model.name}")
+        val first = prefs.pairedAddress != prefs.deviceAddress
+        send(Protocol.riderName(prefs.riderName, first, model.invertedChecksum), "rider name")
+        prefs.pairedAddress = prefs.deviceAddress
+        heartbeat?.cancel()
+        heartbeat = scope.launch {
+            while (isActive) {
+                send(Protocol.phoneStatus(phoneStatus(), model), "status")
+                delay(1000)
+            }
+        }
+    }
+
+    override fun onFrame(bytes: ByteArray) {
+        when (val p = Protocol.parse(bytes)) {
+            is Protocol.Parsed.Status -> {
+                RideStore.log(false, bytes, "cluster")
+                val s = p.status
+                val delta = lastConsumption?.let { prev -> if (s.consumptionRaw != prev) Protocol.consumptionUnits(s.consumptionRaw, model) else 0.0 } ?: 0.0
+                lastConsumption = s.consumptionRaw
+                RideStore.onStatus(s, delta)
+                if (s.odometerKm > 0) prefs.lastOdometerKm = s.odometerKm
+                checkAlerts(s)
+            }
+            is Protocol.Parsed.Unknown -> RideStore.log(false, bytes, "unparsed: ${p.reason}")
+        }
+    }
+
+    override fun onDisconnected(status: Int) {
+        heartbeat?.cancel()
+        link = null
+        lastConsumption = null
+        saveRide()
+        saveParkedLocation()
+        notifyOngoing("Disconnected — retrying")
+        scheduleReconnect(prefs.deviceName ?: "Cluster")
+    }
+
+    // ------------------------------------------------------------ outgoing
+
+    private fun send(frame: ByteArray, note: String) {
+        val l = link ?: return
+        if (!l.ready) return
+        l.send(frame)
+        RideStore.log(true, frame, note)
+    }
+
+    /** Event frames are sent 3x, 200 ms apart, like the original, so the cluster never misses one. */
+    private fun sendBurst(frame: ByteArray, note: String, copies: Int = 3) {
+        scope.launch {
+            repeat(copies) {
+                send(frame, note)
+                delay(200)
+            }
+        }
+    }
+
+    private fun forward(e: RideStore.PhoneEvent) {
+        val inv = model.invertedChecksum
+        when (e) {
+            is RideStore.PhoneEvent.IncomingCall -> if (prefs.forwardCalls) sendBurst(Protocol.call(e.caller, e.source, false, inv), "call")
+            is RideStore.PhoneEvent.OngoingCall -> if (prefs.forwardCalls) sendBurst(Protocol.call(e.caller, e.source, true, inv), "call active")
+            is RideStore.PhoneEvent.MissedCall -> if (prefs.forwardCalls) {
+                RideStore.missedCallsCleared = e.count == 0
+                if (e.count == 0) missedCount = 0
+                sendBurst(Protocol.missedCall(e.count, e.caller, e.source, inv), "missed call")
+            }
+            is RideStore.PhoneEvent.Message -> if (prefs.forwardMessages) {
+                RideStore.messagesCleared = e.count == 0
+                sendBurst(Protocol.message(e.count, e.sender, e.kind, e.isNew, inv), "message")
+            }
+        }
+    }
+
+    private fun onNavigation(nav: RideStore.Navigation?) {
+        navJob?.cancel()
+        if (!prefs.forwardNavigation) return
+        if (nav == null) {
+            // End navigation: 10 inactive frames like the original.
+            val last = Protocol.navigation(8, 0, 0, 12, 0, false, Protocol.NavStatus.NORMAL, false, model)
+            sendBurst(last, "nav end", copies = 10)
+            return
+        }
+        navJob = scope.launch {
+            while (isActive) {
+                val status = if (nav.arrived) Protocol.NavStatus.ARRIVED else Protocol.NavStatus.NORMAL
+                send(
+                    Protocol.navigation(nav.icon, nav.nextTurnMeters, nav.remainingMeters, nav.etaHour12, nav.etaMinute, nav.etaPm, status, true, model),
+                    "nav",
+                )
+                delay(500)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun phoneStatus(): Protocol.PhoneStatus {
+        val bm = getSystemService(BatteryManager::class.java)
+        val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        val signal = runCatching { getSystemService(TelephonyManager::class.java).signalStrength?.level ?: 0 }.getOrDefault(0)
+        val now = Calendar.getInstance()
+        val h = now.get(Calendar.HOUR).let { if (it == 0) 12 else it }
+        return Protocol.PhoneStatus(
+            batteryPercent = pct,
+            charging = bm.isCharging,
+            speedAlertKmh = prefs.speedAlertKmh,
+            signalBars = signal.coerceIn(0, 3),
+            hour12 = h,
+            minute = now.get(Calendar.MINUTE),
+            second = now.get(Calendar.SECOND),
+            messagesCleared = RideStore.messagesCleared,
+            missedCallsCleared = RideStore.missedCallsCleared,
+        )
+    }
+
+    // ------------------------------------------------------------ alerts, trips, parking
+
+    private fun checkAlerts(s: Protocol.ClusterStatus) {
+        val low = if (model.isEv) s.batteryPercent < 20 else s.fuelBars <= 1
+        if (low && !lowFuelWarned) {
+            lowFuelWarned = true
+            val msg = if (model.isEv) "Battery low: ${s.batteryPercent} percent" else "Fuel level low"
+            alert(msg)
+        } else if (!low) {
+            lowFuelWarned = false
+        }
+        val due = prefs.nextServiceKm
+        if (due > 0 && s.odometerKm > 0 && s.odometerKm >= due - 200 && !serviceWarned) {
+            serviceWarned = true
+            alert(if (s.odometerKm >= due) "Service overdue" else "Service due in ${due - s.odometerKm} kilometres")
+        }
+    }
+
+    private fun alert(text: String) {
+        val n = Notification.Builder(this, CH_ALERT)
+            .setSmallIcon(R.drawable.ic_bike)
+            .setContentTitle(text)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(text.hashCode(), n)
+        if (prefs.voiceAlerts) speak(text)
+    }
+
+    private fun speak(text: String) {
+        val existing = tts
+        if (existing != null) {
+            existing.speak(text, TextToSpeech.QUEUE_ADD, null, text)
+            return
+        }
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.getDefault()
+                tts?.speak(text, TextToSpeech.QUEUE_ADD, null, text)
+            }
+        }
+    }
+
+    private fun saveRide() {
+        val (ride, last, samples) = RideStore.endRide() ?: return
+        if (last.odometerKm <= ride.startOdometerKm) return
+        trips.saveSamples(ride.startedAt, samples)
+        trips.add(
+            Trip(ride.startedAt, System.currentTimeMillis(), ride.startOdometerKm, last.odometerKm, ride.maxSpeedKmh, ride.avgSpeedKmh, ride.fuelUsed)
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun saveParkedLocation() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
+        val lm = getSystemService(LocationManager::class.java)
+        val loc = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.FUSED_PROVIDER)
+            .mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
+            .maxByOrNull { it.time } ?: return
+        prefs.parkedLat = loc.latitude
+        prefs.parkedLon = loc.longitude
+        prefs.parkedAt = System.currentTimeMillis()
+    }
+
+    // ------------------------------------------------------------ calls
+
+    private var lastCallState = TelephonyManager.EXTRA_STATE_IDLE
+    private var lastCaller = ""
+    private var missedCount = 0
+
+    private val callReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+            @Suppress("DEPRECATION")
+            val number = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
+            if (number == null && state == TelephonyManager.EXTRA_STATE_RINGING) return // duplicate broadcast without number
+            if (number != null) lastCaller = contactName(number) ?: number.replace("+", "")
+            when (state) {
+                TelephonyManager.EXTRA_STATE_RINGING ->
+                    RideStore.phoneEvents.tryEmit(RideStore.PhoneEvent.IncomingCall(lastCaller, Protocol.Source.PHONE))
+                TelephonyManager.EXTRA_STATE_OFFHOOK -> if (lastCallState == TelephonyManager.EXTRA_STATE_RINGING)
+                    RideStore.phoneEvents.tryEmit(RideStore.PhoneEvent.OngoingCall(lastCaller, Protocol.Source.PHONE))
+                TelephonyManager.EXTRA_STATE_IDLE -> if (lastCallState == TelephonyManager.EXTRA_STATE_RINGING) {
+                    missedCount++
+                    RideStore.phoneEvents.tryEmit(RideStore.PhoneEvent.MissedCall(missedCount, lastCaller, Protocol.Source.PHONE))
+                }
+            }
+            lastCallState = state
+        }
+    }
+
+    private fun contactName(number: String): String? {
+        if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return null
+        val uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number))
+        return runCatching {
+            contentResolver.query(uri, arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        }.getOrNull()
+    }
+
+    // ------------------------------------------------------------ notifications
+
+    private fun createChannels() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CH_ONGOING, "Connection", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_ALERT, "Ride alerts", NotificationManager.IMPORTANCE_HIGH))
+    }
+
+    private fun ongoing(text: String): Notification {
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, RideService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CH_ONGOING)
+            .setSmallIcon(R.drawable.ic_bike)
+            .setContentTitle("RideLink")
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Disconnect", stop).build())
+            .build()
+    }
+
+    private fun notifyOngoing(text: String) {
+        getSystemService(NotificationManager::class.java).notify(1, ongoing(text))
+    }
+
+    private fun shutdown() {
+        reconnectJob?.cancel()
+        heartbeat?.cancel()
+        navJob?.cancel()
+        link?.close()
+        link = null
+        saveRide()
+        saveParkedLocation()
+        RideStore.setLink(RideStore.Link.Idle)
+    }
+
+    override fun onDestroy() {
+        stopping = true
+        shutdown()
+        runCatching { unregisterReceiver(callReceiver) }
+        tts?.shutdown()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_STOP = "com.ridelink.STOP"
+        const val ACTION_RECONNECT = "com.ridelink.RECONNECT"
+        private const val CH_ONGOING = "ongoing"
+        private const val CH_ALERT = "alerts"
+
+        fun start(context: Context) {
+            context.startForegroundService(Intent(context, RideService::class.java))
+        }
+
+        /** Drops any current link and connects to the device saved in Prefs. */
+        fun reconnect(context: Context) {
+            context.startForegroundService(Intent(context, RideService::class.java).setAction(ACTION_RECONNECT))
+        }
+
+        fun stop(context: Context) {
+            context.startService(Intent(context, RideService::class.java).setAction(ACTION_STOP))
+        }
+    }
+}
