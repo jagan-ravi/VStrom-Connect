@@ -23,7 +23,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.ridelink"
+        applicationId = "com.stromrider"
         minSdk = 29
         targetSdk = 36
         versionCode = 1
