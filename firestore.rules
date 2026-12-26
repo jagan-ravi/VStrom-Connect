@@ -1,0 +1,388 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — RideLink (Suzuki V-Strom SX)
+// ===============================================================
+//
+// All user data is strictly owner-isolated under /users/{userId}/...
+// No parent /users/{userId} document is required; each subcollection
+// independently enforces owner-only access and strict schema checks.
+// Synced collections use last-write-wins (updatedAt epoch ms) with
+// soft-delete tombstones (deleted: true), so hard deletes are denied.
+//
+// Document: /users/{userId}/meta/profile
+// Fields:
+//   - riderName: string (required, 0..40 chars)
+//   - lastOdometerKm: int (required, 0..2000000)
+//   - speedAlertKmh: int (required, 0..250)
+//   - lastFuelBars: int (required, 0..6)
+//   - parkedLat: number | null (optional, -90..90)
+//   - parkedLon: number | null (optional, -180..180)
+//   - parkedAt: int (required, epoch ms 0..4102444800000)
+//   - updatedAt: int (required, epoch ms 0..4102444800000)
+//
+// Collection: /users/{userId}/trips/{tripId}
+// Document ID: stable trip UUID
+// Fields:
+//   - id: string (required, immutable, == tripId, 1..128 chars)
+//   - startedAt: int (required, immutable, epoch ms 0..4102444800000)
+//   - endedAt: int (required, epoch ms >= startedAt, <= 4102444800000)
+//   - startOdometerKm: int (required, 0..2000000)
+//   - endOdometerKm: int (required, 0..2000000)
+//   - distanceKm: number (required, 0..50000)
+//   - maxSpeedKmh: int (required, 0..400)
+//   - avgSpeedKmh: int (required, 0..400)
+//   - fuelUsed: number (required, 0..5000)
+//   - notes: string (required, 0..500 chars)
+//   - isDemo: bool (optional, if present must be false)
+//   - updatedAt: int (required, epoch ms 0..4102444800000)
+//   - deleted: bool (required)
+//
+// Collection: /users/{userId}/combinedTrips/{combinedId}
+// Document ID: stable combined-trip UUID
+// Fields:
+//   - id: string (required, immutable, == combinedId, 1..128 chars)
+//   - name: string (required, 1..80 chars when deleted == false, 0..80 when deleted == true)
+//   - tripIds: list (required, size <= 200; member IDs up to 128 chars — CEL has no loop)
+//   - notes: string (required, 0..500 chars)
+//   - createdAt: int (required, immutable, epoch ms 0..4102444800000)
+//   - updatedAt: int (required, epoch ms 0..4102444800000)
+//   - deleted: bool (required)
+//
+// Collection: /users/{userId}/serviceItems/{itemId}
+// Document ID: built-in key (e.g. 'periodic', 'chain_lube') or custom UUID
+// Fields:
+//   - id: string (required, immutable, == itemId, 1..128 chars)
+//   - name: string (required, 1..80 chars when deleted == false, 0..80 when deleted == true)
+//   - category: string (required, enum: PERIODIC | FLUID_FILTER | IGNITION | BRAKES | DRIVETRAIN | CUSTOM)
+//   - intervalKm: int | null (optional, 0..500000)
+//   - intervalDays: int | null (optional, 0..36500)
+//   - firstIntervalKm: int | null (optional, 0..500000)
+//   - firstIntervalDays: int | null (optional, 0..36500)
+//   - soonThresholdKm: int (required, 0..500000)
+//   - soonThresholdDays: int (required, 0..36500)
+//   - lastDoneOdometerKm: int | null (optional, 0..2000000)
+//   - lastDoneAt: int | null (optional, epoch ms 0..4102444800000)
+//   - notes: string (required, 0..500 chars)
+//   - updatedAt: int (required, epoch ms 0..4102444800000)
+//   - deleted: bool (required)
+//
+// Collection: /users/{userId}/serviceRecords/{recordId}
+// Document ID: stable service-record UUID
+// Fields:
+//   - id: string (required, immutable, == recordId, 1..128 chars)
+//   - itemId: string (required, 1..80 chars)
+//   - itemName: string (required, 1..80 chars)
+//   - category: string (required, enum: PERIODIC | FLUID_FILTER | IGNITION | BRAKES | DRIVETRAIN | CUSTOM)
+//   - action: string (required, 1..40 chars)
+//   - odometerKm: int (required, 0..2000000)
+//   - timestamp: int (required, epoch ms 0..4102444800000)
+//   - cost: number | null (optional, 0..10000000)
+//   - notes: string (required, 0..500 chars)
+//   - isDemo: bool (required, must be false)
+//   - updatedAt: int (required, epoch ms 0..4102444800000)
+//   - deleted: bool (required)
+//
+// Collection: /users/{userId}/healthLogs/{logId}
+// Document ID: stable health-log UUID
+// Fields:
+//   - id: string (required, immutable, == logId, 1..128 chars)
+//   - type: string (required, enum: BATTERY_VOLTAGE | ENGINE_TEMP)
+//   - value: number (required; BATTERY_VOLTAGE: 0..30 V, ENGINE_TEMP: -50..300 C)
+//   - odometerKm: int (required, 0..2000000)
+//   - timestamp: int (required, epoch ms 0..4102444800000)
+//   - notes: string (required, 0..500 chars)
+//   - isDemo: bool (required, must be false)
+//   - updatedAt: int (required, epoch ms 0..4102444800000)
+//   - deleted: bool (required)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidId(val, docId) {
+      return val is string && val == docId && val.size() >= 1 && val.size() <= 128;
+    }
+
+    function isValidIntRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isValidEpochMs(val) {
+      // Allows historical/offline timestamps (0..year 2100) while blocking negatives/overflow.
+      return isValidIntRange(val, 0, 4102444800000);
+    }
+
+    function isValidNumberRange(val, minVal, maxVal) {
+      // Range comparisons in CEL also reject NaN and +/-Infinity.
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isOptionalIntInRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+        data[field] == null ||
+        isValidIntRange(data[field], minVal, maxVal);
+    }
+
+    function isOptionalNumberInRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+        data[field] == null ||
+        isValidNumberRange(data[field], minVal, maxVal);
+    }
+
+    function isValidServiceCategory(cat) {
+      return cat in ['PERIODIC', 'FLUID_FILTER', 'IGNITION', 'BRAKES', 'DRIVETRAIN', 'CUSTOM'];
+    }
+
+    function isValidHealthValue(type, val) {
+      return val is number && (
+        (type == 'BATTERY_VOLTAGE' && val >= 0 && val <= 30) ||
+        (type == 'ENGINE_TEMP' && val >= -50 && val <= 300)
+      );
+    }
+
+    // ===============================================================
+    // Domain Validators (called in BOTH create and update)
+    // ===============================================================
+
+    function isValidProfile(data) {
+      let allowed = [
+        'riderName', 'lastOdometerKm', 'speedAlertKmh', 'lastFuelBars',
+        'parkedLat', 'parkedLon', 'parkedAt', 'updatedAt'
+      ];
+      let required = [
+        'riderName', 'lastOdometerKm', 'speedAlertKmh', 'lastFuelBars',
+        'parkedAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isValidString(data.riderName, 0, 40) &&
+        isValidIntRange(data.lastOdometerKm, 0, 2000000) &&
+        isValidIntRange(data.speedAlertKmh, 0, 250) &&
+        isValidIntRange(data.lastFuelBars, 0, 6) &&
+        isOptionalNumberInRange(data, 'parkedLat', -90, 90) &&
+        isOptionalNumberInRange(data, 'parkedLon', -180, 180) &&
+        isValidEpochMs(data.parkedAt) &&
+        isValidEpochMs(data.updatedAt);
+    }
+
+    function isValidTrip(data, tripId) {
+      let allowed = [
+        'id', 'startedAt', 'endedAt', 'startOdometerKm', 'endOdometerKm',
+        'distanceKm', 'maxSpeedKmh', 'avgSpeedKmh', 'fuelUsed', 'notes',
+        'isDemo', 'updatedAt', 'deleted'
+      ];
+      let required = [
+        'id', 'startedAt', 'endedAt', 'startOdometerKm', 'endOdometerKm',
+        'distanceKm', 'maxSpeedKmh', 'avgSpeedKmh', 'fuelUsed', 'notes',
+        'updatedAt', 'deleted'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isValidId(data.id, tripId) &&
+        isValidEpochMs(data.startedAt) &&
+        isValidEpochMs(data.endedAt) &&
+        data.endedAt >= data.startedAt &&
+        isValidIntRange(data.startOdometerKm, 0, 2000000) &&
+        isValidIntRange(data.endOdometerKm, 0, 2000000) &&
+        isValidNumberRange(data.distanceKm, 0, 50000) &&
+        isValidIntRange(data.maxSpeedKmh, 0, 400) &&
+        isValidIntRange(data.avgSpeedKmh, 0, 400) &&
+        isValidNumberRange(data.fuelUsed, 0, 5000) &&
+        isValidString(data.notes, 0, 500) &&
+        (!('isDemo' in data) || data.isDemo == false) &&
+        isValidEpochMs(data.updatedAt) &&
+        data.deleted is bool;
+    }
+
+    function isValidCombinedTrip(data, combinedId) {
+      let allowed = ['id', 'name', 'tripIds', 'notes', 'createdAt', 'updatedAt', 'deleted'];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        isValidId(data.id, combinedId) &&
+        data.deleted is bool &&
+        data.name is string &&
+        data.name.size() <= 80 &&
+        (data.deleted == true || data.name.size() >= 1) &&
+        // CEL cannot iterate lists; bound size and sanity-check first element when non-empty.
+        data.tripIds is list &&
+        data.tripIds.size() <= 200 &&
+        (data.tripIds.size() == 0 || isValidString(data.tripIds[0], 1, 128)) &&
+        isValidString(data.notes, 0, 500) &&
+        isValidEpochMs(data.createdAt) &&
+        isValidEpochMs(data.updatedAt);
+    }
+
+    function isValidServiceItem(data, itemId) {
+      let allowed = [
+        'id', 'name', 'category', 'intervalKm', 'intervalDays',
+        'firstIntervalKm', 'firstIntervalDays', 'soonThresholdKm',
+        'soonThresholdDays', 'lastDoneOdometerKm', 'lastDoneAt',
+        'notes', 'updatedAt', 'deleted'
+      ];
+      let required = [
+        'id', 'name', 'category', 'soonThresholdKm', 'soonThresholdDays',
+        'notes', 'updatedAt', 'deleted'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isValidId(data.id, itemId) &&
+        data.deleted is bool &&
+        data.name is string &&
+        data.name.size() <= 80 &&
+        (data.deleted == true || data.name.size() >= 1) &&
+        isValidServiceCategory(data.category) &&
+        isOptionalIntInRange(data, 'intervalKm', 0, 500000) &&
+        isOptionalIntInRange(data, 'intervalDays', 0, 36500) &&
+        isOptionalIntInRange(data, 'firstIntervalKm', 0, 500000) &&
+        isOptionalIntInRange(data, 'firstIntervalDays', 0, 36500) &&
+        isValidIntRange(data.soonThresholdKm, 0, 500000) &&
+        isValidIntRange(data.soonThresholdDays, 0, 36500) &&
+        isOptionalIntInRange(data, 'lastDoneOdometerKm', 0, 2000000) &&
+        isOptionalIntInRange(data, 'lastDoneAt', 0, 4102444800000) &&
+        isValidString(data.notes, 0, 500) &&
+        isValidEpochMs(data.updatedAt);
+    }
+
+    function isValidServiceRecord(data, recordId) {
+      let allowed = [
+        'id', 'itemId', 'itemName', 'category', 'action', 'odometerKm',
+        'timestamp', 'cost', 'notes', 'isDemo', 'updatedAt', 'deleted'
+      ];
+      let required = [
+        'id', 'itemId', 'itemName', 'category', 'action', 'odometerKm',
+        'timestamp', 'notes', 'isDemo', 'updatedAt', 'deleted'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, required) &&
+        isValidId(data.id, recordId) &&
+        isValidString(data.itemId, 1, 80) &&
+        isValidString(data.itemName, 1, 80) &&
+        isValidServiceCategory(data.category) &&
+        isValidString(data.action, 1, 40) &&
+        isValidIntRange(data.odometerKm, 0, 2000000) &&
+        isValidEpochMs(data.timestamp) &&
+        isOptionalNumberInRange(data, 'cost', 0, 10000000) &&
+        isValidString(data.notes, 0, 500) &&
+        data.isDemo == false &&
+        isValidEpochMs(data.updatedAt) &&
+        data.deleted is bool;
+    }
+
+    function isValidHealthLog(data, logId) {
+      let allowed = [
+        'id', 'type', 'value', 'odometerKm', 'timestamp',
+        'notes', 'isDemo', 'updatedAt', 'deleted'
+      ];
+      return hasOnlyAllowedFields(data, allowed) &&
+        hasRequiredFields(data, allowed) &&
+        isValidId(data.id, logId) &&
+        data.type in ['BATTERY_VOLTAGE', 'ENGINE_TEMP'] &&
+        isValidHealthValue(data.type, data.value) &&
+        isValidIntRange(data.odometerKm, 0, 2000000) &&
+        isValidEpochMs(data.timestamp) &&
+        isValidString(data.notes, 0, 500) &&
+        data.isDemo == false &&
+        isValidEpochMs(data.updatedAt) &&
+        data.deleted is bool;
+    }
+
+    // ===============================================================
+    // Per-User Data Rules
+    // ===============================================================
+
+    match /users/{userId} {
+
+      // Rider profile & last known bike state (exact singleton document)
+      match /meta/profile {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isValidProfile(request.resource.data);
+        allow delete: if false;
+      }
+
+      // Individual trip legs (soft-delete via deleted: true tombstones)
+      match /trips/{tripId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidTrip(request.resource.data, tripId);
+        allow update: if isOwner(userId) &&
+          isValidTrip(request.resource.data, tripId) &&
+          areImmutableFieldsUnchanged(['id', 'startedAt']);
+        allow delete: if false;
+      }
+
+      // Named grouped trips (soft-delete via deleted: true tombstones)
+      match /combinedTrips/{combinedId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidCombinedTrip(request.resource.data, combinedId);
+        allow update: if isOwner(userId) &&
+          isValidCombinedTrip(request.resource.data, combinedId) &&
+          areImmutableFieldsUnchanged(['id', 'createdAt']);
+        allow delete: if false;
+      }
+
+      // Maintenance schedule items (soft-delete via deleted: true tombstones)
+      match /serviceItems/{itemId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidServiceItem(request.resource.data, itemId);
+        allow update: if isOwner(userId) &&
+          isValidServiceItem(request.resource.data, itemId) &&
+          areImmutableFieldsUnchanged(['id']);
+        allow delete: if false;
+      }
+
+      // Completed service & part replacement history (soft-delete via tombstones)
+      match /serviceRecords/{recordId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidServiceRecord(request.resource.data, recordId);
+        allow update: if isOwner(userId) &&
+          isValidServiceRecord(request.resource.data, recordId) &&
+          areImmutableFieldsUnchanged(['id']);
+        allow delete: if false;
+      }
+
+      // Manual battery voltage & engine temperature logs (soft-delete via tombstones)
+      match /healthLogs/{logId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidHealthLog(request.resource.data, logId);
+        allow update: if isOwner(userId) &&
+          isValidHealthLog(request.resource.data, logId) &&
+          areImmutableFieldsUnchanged(['id']);
+        allow delete: if false;
+      }
+    }
+
+    // Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
