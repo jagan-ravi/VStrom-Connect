@@ -1,12 +1,11 @@
 package com.ridelink.protocol
 
 /**
- * Suzuki Ride Connect cluster protocol (reverse engineered, see docs/PROTOCOL_TX.md).
+ * Suzuki V-STROM SX cluster protocol (reverse engineered, see docs/PROTOCOL.md).
  *
  * Every frame is exactly 30 bytes:
  *   [0] 0xA5  [1] type '1'..'7'  [2..27] payload  [28] checksum  [29] 0x7F
- * Checksum = low byte of sum(bytes[1..27]); inverted (bitwise NOT) for the first-gen
- * "AS" clusters (Access 125 / Burgman Street, names ?AS01 ?AS02 ?AS11 ?AS12 ?AS21).
+ * Checksum = low byte of sum(bytes[1..27]).
  */
 object Protocol {
     const val FRAME_LEN = 30
@@ -14,11 +13,10 @@ object Protocol {
     const val EOF: Byte = 0x7F
     private const val FF: Byte = 0xFF.toByte()
 
-    fun checksum(frame: ByteArray, inverted: Boolean): Byte {
+    fun checksum(frame: ByteArray): Byte {
         var sum = 0
         for (i in 1..27) sum += frame[i].toInt() and 0xFF
-        val s = sum and 0xFF
-        return (if (inverted) s.inv() and 0xFF else s).toByte()
+        return (sum and 0xFF).toByte()
     }
 
     private fun frame(type: Char): ByteArray =
@@ -27,8 +25,8 @@ object Protocol {
             it[1] = type.code.toByte()
         }
 
-    private fun ByteArray.seal(inverted: Boolean): ByteArray {
-        this[28] = checksum(this, inverted)
+    private fun ByteArray.seal(): ByteArray {
+        this[28] = checksum(this)
         this[29] = EOF
         return this
     }
@@ -60,11 +58,9 @@ object Protocol {
         val odometerKm: Int,
         val tripAKm: Double,
         val tripBKm: Double,
-        /** Fuel bars 0..6 (ICE models). */
+        /** Fuel bars 0..6. */
         val fuelBars: Int,
-        /** Raw byte 24 minus 0x40: battery SoC % on e-ACCESS. */
-        val batteryPercent: Int,
-        /** Raw 24-bit consumption counter (bytes 25..27); scaling depends on model. */
+        /** Raw 24-bit fuel consumption counter (bytes 25..27). */
         val consumptionRaw: Int,
         val unknownByte23: Int,
     )
@@ -74,11 +70,10 @@ object Protocol {
         data class Unknown(val reason: String) : Parsed
     }
 
-    /** Validates checksum in either polarity so the parser never depends on model detection. */
     fun parse(raw: ByteArray): Parsed {
         if (raw.size != FRAME_LEN) return Parsed.Unknown("len=${raw.size}")
         if (raw[0] != SOF || raw[29] != EOF) return Parsed.Unknown("bad framing")
-        if (raw[28] != checksum(raw, false) && raw[28] != checksum(raw, true)) return Parsed.Unknown("bad checksum")
+        if (raw[28] != checksum(raw)) return Parsed.Unknown("bad checksum")
         if (raw[1] != '7'.code.toByte()) return Parsed.Unknown("type=${raw[1].toInt().toChar()}")
         val s = String(raw, Charsets.ISO_8859_1)
         fun num(a: Int, b: Int) = s.substring(a, b).trim().toIntOrNull() ?: 0
@@ -90,29 +85,24 @@ object Protocol {
                 tripAKm = num(11, 17) / 10.0,
                 tripBKm = num(17, 23) / 10.0,
                 fuelBars = if (fuelByte in '1'.code..'6'.code) fuelByte - '0'.code else 0,
-                batteryPercent = (fuelByte - 0x40).coerceIn(0, 100),
                 consumptionRaw = ((raw[25].toInt() and 0xFF) shl 16) or ((raw[26].toInt() and 0xFF) shl 8) or (raw[27].toInt() and 0xFF),
                 unknownByte23 = raw[23].toInt() and 0xFF,
             )
         )
     }
 
-    /** Fuel litres (or kWh) represented by one consumption counter value, per original app scaling. */
-    fun consumptionUnits(raw: Int, model: Model): Double = when {
-        model.isEv -> raw / 10000.0
-        model.isTft -> raw / 10.0 / 2048.0
-        else -> ((raw shr 11) + (raw and 0x7FF) / 2048.0) / 10.0
-    }
+    /** Fuel litres represented by one consumption counter value (13.11 fixed-point / 10). */
+    fun consumptionUnits(raw: Int): Double = ((raw shr 11) + (raw and 0x7FF) / 2048.0) / 10.0
 
     // ---------------------------------------------------------------- TX
 
     /** Type '6': rider name handshake. [firstPairing] = 'F' else 'R'. */
-    fun riderName(name: String, firstPairing: Boolean, inverted: Boolean): ByteArray =
+    fun riderName(name: String, firstPairing: Boolean): ByteArray =
         frame('6').apply {
             ascii(2, 20, name)
             fill(22, 26)
             this[27] = (if (firstPairing) 'F' else 'R').code.toByte()
-        }.seal(inverted)
+        }.seal()
 
     data class PhoneStatus(
         val batteryPercent: Int,
@@ -126,13 +116,10 @@ object Protocol {
         val second: Int,
         val messagesCleared: Boolean,
         val missedCallsCleared: Boolean,
-        /** 0 unknown, 1 clear ... 11 windy (see doc §4.2). */
-        val weatherCode: Int = 1,
-        val temperatureC: Int? = null,
     )
 
-    /** Type '3': phone status heartbeat (~1 Hz). */
-    fun phoneStatus(p: PhoneStatus, model: Model): ByteArray =
+    /** Type '3': phone status heartbeat (~1 Hz), Path B framing used by V-STROM SX. */
+    fun phoneStatus(p: PhoneStatus): ByteArray =
         frame('3').apply {
             val bars = when {
                 p.batteryPercent >= 75 -> 3
@@ -140,51 +127,47 @@ object Protocol {
                 p.batteryPercent >= 25 -> 1
                 else -> 0
             }
-            this[2] = if (model.isTft || model.isEv) p.batteryPercent.coerceIn(0, 100).toByte() else ('0' + bars).code.toByte()
+            this[2] = ('0' + bars).code.toByte()
             this[3] = (if (p.charging) 'Y' else 'N').code.toByte()
             if (p.speedAlertKmh > 0) digits(4, 3, p.speedAlertKmh) else fill(4, 6)
-            this[7] = if (!model.invertedChecksum && p.signalBars == 0) 0 else ('0' + p.signalBars.coerceIn(0, 3)).code.toByte()
+            this[7] = if (p.signalBars == 0) 0 else ('0' + p.signalBars.coerceIn(0, 3)).code.toByte()
             digits(8, 2, p.hour12)
             digits(10, 2, p.minute)
             digits(12, 2, p.second)
             this[14] = (if (p.messagesCleared) 'Y' else 'N').code.toByte()
             this[15] = (if (p.missedCallsCleared) 'Y' else 'N').code.toByte()
-            if (model.invertedChecksum) {
-                fill(16, 27)
-            } else {
-                fill(16, 20)
-                this[21] = p.weatherCode.toByte()
-                this[22] = (p.temperatureC?.let { 115 + Math.ceil(it * 9.0 / 5.0 + 32).toInt() } ?: 0).coerceIn(0, 255).toByte()
-                this[23] = 1
-                fill(24, 27)
-            }
-        }.seal(model.invertedChecksum)
+            fill(16, 20)
+            this[21] = 1
+            this[22] = 0
+            this[23] = 1
+            fill(24, 27)
+        }.seal()
 
     enum class Source(val code: Char) { PHONE('N'), WHATSAPP('W') }
 
     /** Type '2': incoming ('1') or ongoing ('2') call. */
-    fun call(caller: String, source: Source, ongoing: Boolean, inverted: Boolean): ByteArray =
+    fun call(caller: String, source: Source, ongoing: Boolean): ByteArray =
         frame('2').apply {
             ascii(2, 20, caller)
             this[22] = source.code.code.toByte()
             this[23] = (if (ongoing) '2' else '1').code.toByte()
             fill(24, 27)
-        }.seal(inverted)
+        }.seal()
 
     /** Type '4': missed calls; count 0 clears the icon. */
-    fun missedCall(count: Int, caller: String, source: Source, inverted: Boolean): ByteArray =
+    fun missedCall(count: Int, caller: String, source: Source): ByteArray =
         frame('4').apply {
             this[2] = FF
             this[3] = count.coerceIn(0, 255).toByte()
             ascii(4, 20, caller)
             this[24] = source.code.code.toByte()
             fill(25, 27)
-        }.seal(inverted)
+        }.seal()
 
-    enum class MessageKind(val code: Char) { SMS('N'), WHATSAPP('W'), CALENDAR('X') }
+    enum class MessageKind(val code: Char) { SMS('N'), WHATSAPP('W') }
 
     /** Type '5': message notification. [isNew] false = notification removed / count update. */
-    fun message(count: Int, sender: String, kind: MessageKind, isNew: Boolean, inverted: Boolean): ByteArray =
+    fun message(count: Int, sender: String, kind: MessageKind, isNew: Boolean): ByteArray =
         frame('5').apply {
             this[2] = FF
             this[3] = (if (isNew) 'Y' else 'N').code.toByte()
@@ -192,7 +175,7 @@ object Protocol {
             ascii(5, 20, sender)
             this[25] = kind.code.code.toByte()
             fill(26, 27)
-        }.seal(inverted)
+        }.seal()
 
     /** Navigation status byte [23]. */
     enum class NavStatus(val code: Char) {
@@ -212,15 +195,13 @@ object Protocol {
         pm: Boolean,
         status: NavStatus,
         active: Boolean,
-        model: Model,
     ): ByteArray = frame('1').apply {
         val effectiveIcon = if (status in setOf(NavStatus.NORMAL, NavStatus.VIA_REACHED, NavStatus.ARRIVED)) icon else 46
         this[2] = effectiveIcon.toByte()
         this[3] = FF
         val (d1, u1) = formatDistance(if (status == NavStatus.ARRIVED) 0 else nextTurnMeters)
         ascii(4, 4, d1); this[8] = u1.code.toByte()
-        var eta = "%02d%02d%s".format(etaHour12, etaMinute, if (pm) "PM" else "AM")
-        if ((model.isTft || model.isEv) && eta[0] == '0') eta = " " + eta.substring(1)
+        val eta = "%02d%02d%s".format(etaHour12, etaMinute, if (pm) "PM" else "AM")
         for (i in 0 until 6) this[9 + i] = eta[i].code.toByte()
         fill(15, 17)
         val (d2, u2) = formatDistance(if (status == NavStatus.ARRIVED) 0 else remainingMeters)
@@ -228,7 +209,7 @@ object Protocol {
         this[23] = status.code.code.toByte()
         this[24] = (if (active) '1' else '0').code.toByte()
         fill(25, 27)
-    }.seal(model.invertedChecksum)
+    }.seal()
 
     /** <1 km → "0450"+M; <10 km → "01.2"+K; <100 km → "25.3"+K; else "0123"+K. */
     fun formatDistance(meters: Int): Pair<String, Char> {
