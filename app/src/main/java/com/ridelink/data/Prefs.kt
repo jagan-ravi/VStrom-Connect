@@ -53,6 +53,11 @@ class Prefs(context: Context) {
         get() = p.getInt("last_odometer", 0)
         set(v) = p.edit { putInt("last_odometer", v) }
 
+    /** -1 = no cluster reading received yet. */
+    var lastFuelBars: Int
+        get() = p.getInt("last_fuel_bars", -1)
+        set(v) = p.edit { putInt("last_fuel_bars", v) }
+
     var parkedLat: Double?
         get() = p.getString("parked_lat", null)?.toDoubleOrNull()
         set(v) = p.edit { putString("parked_lat", v?.toString()) }
@@ -64,4 +69,22 @@ class Prefs(context: Context) {
     var parkedAt: Long
         get() = p.getLong("parked_at", 0)
         set(v) = p.edit { putLong("parked_at", v) }
+
+    var lastSyncedAt: Long
+        get() = p.getLong("last_synced_at", 0)
+        set(v) = p.edit { putLong("last_synced_at", v) }
+
+    var profileUpdatedAt: Long
+        get() = p.getLong("profile_updated_at", 0)
+        set(v) = p.edit { putLong("profile_updated_at", v) }
+
+    fun touchProfile() {
+        profileUpdatedAt = System.currentTimeMillis()
+    }
+
+    fun getNotifiedLevel(itemId: String): String? = p.getString("notified_$itemId", null)
+
+    fun setNotifiedLevel(itemId: String, level: String) = p.edit { putString("notified_$itemId", level) }
+
+    fun clearNotifiedLevel(itemId: String) = p.edit { remove("notified_$itemId") }
 }

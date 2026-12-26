@@ -1,7 +1,6 @@
 package com.ridelink.data
 
 import android.util.Log
-import com.ridelink.protocol.Model
 import com.ridelink.protocol.Protocol
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -24,6 +23,7 @@ object RideStore {
     data class LiveRide(
         val startedAt: Long,
         val startOdometerKm: Int,
+        val startTripAKm: Double,
         val maxSpeedKmh: Int = 0,
         val speedSamples: Long = 0,
         val speedSum: Long = 0,
@@ -33,13 +33,20 @@ object RideStore {
     }
 
     /** One point of the ride's time series, recorded every [SAMPLE_MS]. */
-    data class Sample(val tMs: Long, val speedKmh: Int, val odometerKm: Int, val levelPercent: Int, val fuelUsed: Double)
+    data class Sample(
+        val tMs: Long,
+        val speedKmh: Int,
+        val odometerKm: Int,
+        val levelPercent: Int,
+        val fuelUsed: Double,
+        val distanceKm: Double = 0.0,
+    )
 
     data class EndedRide(val ride: LiveRide, val last: Protocol.ClusterStatus, val samples: List<Sample>)
 
     const val SAMPLE_MS = 2000L
 
-    data class PacketLine(val time: Long, val outgoing: Boolean, val hex: String, val note: String)
+    data class PacketLine(val time: Long, val outgoing: Boolean, val hex: String, val note: String, val raw: ByteArray? = null)
 
     /** Events produced by phone-side listeners and consumed by the BLE service. */
     sealed interface PhoneEvent {
@@ -66,9 +73,6 @@ object RideStore {
     private val _status = MutableStateFlow<Protocol.ClusterStatus?>(null)
     val status: StateFlow<Protocol.ClusterStatus?> = _status.asStateFlow()
 
-    private val _model = MutableStateFlow(Model.UNKNOWN)
-    val model: StateFlow<Model> = _model.asStateFlow()
-
     private val _ride = MutableStateFlow<LiveRide?>(null)
     val ride: StateFlow<LiveRide?> = _ride.asStateFlow()
 
@@ -87,13 +91,12 @@ object RideStore {
     @Volatile var missedCallsCleared = true
 
     fun setLink(l: Link) { _link.value = l }
-    fun setModel(m: Model) { _model.value = m }
     fun setNavigation(n: Navigation?) { _navigation.value = n }
 
     fun onStatus(s: Protocol.ClusterStatus, fuelDelta: Double) {
         _status.value = s
         _ride.update { r ->
-            val ride = r ?: LiveRide(System.currentTimeMillis(), s.odometerKm)
+            val ride = r ?: LiveRide(System.currentTimeMillis(), s.odometerKm, s.tripAKm)
             ride.copy(
                 maxSpeedKmh = maxOf(ride.maxSpeedKmh, s.speedKmh),
                 speedSamples = if (s.speedKmh > 0) ride.speedSamples + 1 else ride.speedSamples,
@@ -105,8 +108,11 @@ object RideStore {
         val t = System.currentTimeMillis() - r.startedAt
         val lastT = _samples.value.lastOrNull()?.tMs
         if (lastT == null || t - lastT >= SAMPLE_MS) {
-            val level = if (_model.value.isEv) s.batteryPercent else (s.fuelBars * 100 / 6)
-            _samples.update { it + Sample(t, s.speedKmh, s.odometerKm, level, r.fuelUsed) }
+            val level = s.fuelBars * 100 / 6
+            val tripADelta = s.tripAKm - r.startTripAKm
+            val odoDelta = (s.odometerKm - r.startOdometerKm).coerceAtLeast(0).toDouble()
+            val dist = if (tripADelta >= 0.0 && tripADelta <= odoDelta + 2.0) tripADelta else odoDelta
+            _samples.update { it + Sample(t, s.speedKmh, s.odometerKm, level, r.fuelUsed, dist) }
         }
     }
 
@@ -121,7 +127,7 @@ object RideStore {
     }
 
     fun log(outgoing: Boolean, bytes: ByteArray, note: String) {
-        val line = PacketLine(System.currentTimeMillis(), outgoing, Protocol.hex(bytes), note)
+        val line = PacketLine(System.currentTimeMillis(), outgoing, Protocol.hex(bytes), note, bytes.copyOf())
         Log.i("RideLinkPkt", "${if (outgoing) "TX" else "RX"} ${line.hex} | $note")
         _packets.update { (listOf(line) + it).take(300) }
     }
