@@ -24,8 +24,13 @@ import android.telephony.TelephonyManager
 import com.ridelink.MainActivity
 import com.ridelink.R
 import com.ridelink.ble.ClusterLink
+import com.ridelink.cloud.FirebaseSyncManager
+import com.ridelink.data.MaintenanceStore
 import com.ridelink.data.Prefs
 import com.ridelink.data.RideStore
+import com.ridelink.data.ServiceCategory
+import com.ridelink.data.ServiceEvaluator
+import com.ridelink.data.ServiceUrgency
 import com.ridelink.data.Trip
 import com.ridelink.data.TripLog
 import com.ridelink.protocol.Model
@@ -47,8 +52,9 @@ class RideService : Service(), ClusterLink.Listener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var prefs: Prefs
     private lateinit var trips: TripLog
+    private lateinit var maintenance: MaintenanceStore
+    private lateinit var syncManager: FirebaseSyncManager
     private var link: ClusterLink? = null
-    private var model = Model.UNKNOWN
     private var heartbeat: Job? = null
     private var navJob: Job? = null
     private var reconnectJob: Job? = null
@@ -56,7 +62,6 @@ class RideService : Service(), ClusterLink.Listener {
     private var stopping = false
     private var tts: TextToSpeech? = null
     private var lowFuelWarned = false
-    private var serviceWarned = false
     private var lastConsumption: Int? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -65,7 +70,10 @@ class RideService : Service(), ClusterLink.Listener {
         super.onCreate()
         prefs = Prefs(this)
         trips = TripLog(this)
+        maintenance = MaintenanceStore.get(this)
+        syncManager = FirebaseSyncManager.get(this)
         createChannels()
+        checkServiceAlerts(prefs.lastOdometerKm)
         registerReceiver(callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
         scope.launch { RideStore.phoneEvents.collect(::forward) }
         scope.launch {
@@ -98,8 +106,6 @@ class RideService : Service(), ClusterLink.Listener {
     private fun connect() {
         val address = prefs.deviceAddress ?: run { stopSelf(); return }
         val name = prefs.deviceName ?: address
-        model = Model.fromBleName(prefs.deviceName)
-        RideStore.setModel(model)
         val adapter = getSystemService(BluetoothManager::class.java).adapter
         if (adapter?.isEnabled != true) {
             scheduleReconnect(name)
@@ -126,14 +132,14 @@ class RideService : Service(), ClusterLink.Listener {
         attempt = 0
         val name = prefs.deviceName ?: "Cluster"
         RideStore.setLink(RideStore.Link.Connected(name))
-        notifyOngoing("Connected to ${model.name}")
+        notifyOngoing("Connected to ${Model.NAME}")
         val first = prefs.pairedAddress != prefs.deviceAddress
-        send(Protocol.riderName(prefs.riderName, first, model.invertedChecksum), "rider name")
+        send(Protocol.riderName(prefs.riderName, first), "rider name")
         prefs.pairedAddress = prefs.deviceAddress
         heartbeat?.cancel()
         heartbeat = scope.launch {
             while (isActive) {
-                send(Protocol.phoneStatus(phoneStatus(), model), "status")
+                send(Protocol.phoneStatus(phoneStatus()), "status")
                 delay(1000)
             }
         }
@@ -144,10 +150,12 @@ class RideService : Service(), ClusterLink.Listener {
             is Protocol.Parsed.Status -> {
                 RideStore.log(false, bytes, "cluster")
                 val s = p.status
-                val delta = lastConsumption?.let { prev -> if (s.consumptionRaw != prev) Protocol.consumptionUnits(s.consumptionRaw, model) else 0.0 } ?: 0.0
+                val delta = lastConsumption?.let { prev -> if (s.consumptionRaw != prev) Protocol.consumptionUnits(s.consumptionRaw) else 0.0 } ?: 0.0
                 lastConsumption = s.consumptionRaw
                 RideStore.onStatus(s, delta)
                 if (s.odometerKm > 0) prefs.lastOdometerKm = s.odometerKm
+                prefs.lastFuelBars = s.fuelBars
+                prefs.touchProfile()
                 checkAlerts(s)
             }
             is Protocol.Parsed.Unknown -> RideStore.log(false, bytes, "unparsed: ${p.reason}")
@@ -184,18 +192,17 @@ class RideService : Service(), ClusterLink.Listener {
     }
 
     private fun forward(e: RideStore.PhoneEvent) {
-        val inv = model.invertedChecksum
         when (e) {
-            is RideStore.PhoneEvent.IncomingCall -> if (prefs.forwardCalls) sendBurst(Protocol.call(e.caller, e.source, false, inv), "call")
-            is RideStore.PhoneEvent.OngoingCall -> if (prefs.forwardCalls) sendBurst(Protocol.call(e.caller, e.source, true, inv), "call active")
+            is RideStore.PhoneEvent.IncomingCall -> if (prefs.forwardCalls) sendBurst(Protocol.call(e.caller, e.source, false), "call")
+            is RideStore.PhoneEvent.OngoingCall -> if (prefs.forwardCalls) sendBurst(Protocol.call(e.caller, e.source, true), "call active")
             is RideStore.PhoneEvent.MissedCall -> if (prefs.forwardCalls) {
                 RideStore.missedCallsCleared = e.count == 0
                 if (e.count == 0) missedCount = 0
-                sendBurst(Protocol.missedCall(e.count, e.caller, e.source, inv), "missed call")
+                sendBurst(Protocol.missedCall(e.count, e.caller, e.source), "missed call")
             }
             is RideStore.PhoneEvent.Message -> if (prefs.forwardMessages) {
                 RideStore.messagesCleared = e.count == 0
-                sendBurst(Protocol.message(e.count, e.sender, e.kind, e.isNew, inv), "message")
+                sendBurst(Protocol.message(e.count, e.sender, e.kind, e.isNew), "message")
             }
         }
     }
@@ -205,7 +212,7 @@ class RideService : Service(), ClusterLink.Listener {
         if (!prefs.forwardNavigation) return
         if (nav == null) {
             // End navigation: 10 inactive frames like the original.
-            val last = Protocol.navigation(8, 0, 0, 12, 0, false, Protocol.NavStatus.NORMAL, false, model)
+            val last = Protocol.navigation(8, 0, 0, 12, 0, false, Protocol.NavStatus.NORMAL, false)
             sendBurst(last, "nav end", copies = 10)
             return
         }
@@ -213,7 +220,7 @@ class RideService : Service(), ClusterLink.Listener {
             while (isActive) {
                 val status = if (nav.arrived) Protocol.NavStatus.ARRIVED else Protocol.NavStatus.NORMAL
                 send(
-                    Protocol.navigation(nav.icon, nav.nextTurnMeters, nav.remainingMeters, nav.etaHour12, nav.etaMinute, nav.etaPm, status, true, model),
+                    Protocol.navigation(nav.icon, nav.nextTurnMeters, nav.remainingMeters, nav.etaHour12, nav.etaMinute, nav.etaPm, status, true),
                     "nav",
                 )
                 delay(500)
@@ -244,29 +251,45 @@ class RideService : Service(), ClusterLink.Listener {
     // ------------------------------------------------------------ alerts, trips, parking
 
     private fun checkAlerts(s: Protocol.ClusterStatus) {
-        val low = if (model.isEv) s.batteryPercent < 20 else s.fuelBars <= 1
+        val low = s.fuelBars <= 1
         if (low && !lowFuelWarned) {
             lowFuelWarned = true
-            val msg = if (model.isEv) "Battery low: ${s.batteryPercent} percent" else "Fuel level low"
-            alert(msg)
+            alert("Fuel level low", CH_ALERT)
         } else if (!low) {
             lowFuelWarned = false
         }
-        val due = prefs.nextServiceKm
-        if (due > 0 && s.odometerKm > 0 && s.odometerKm >= due - 200 && !serviceWarned) {
-            serviceWarned = true
-            alert(if (s.odometerKm >= due) "Service overdue" else "Service due in ${due - s.odometerKm} kilometres")
+        checkServiceAlerts(s.odometerKm)
+    }
+
+    private fun checkServiceAlerts(currentOdoKm: Int) {
+        val now = System.currentTimeMillis()
+        maintenance.items.value.forEach { item ->
+            val st = ServiceEvaluator.evaluate(item, currentOdoKm, now)
+            if (st.urgency != ServiceUrgency.DUE_SOON && st.urgency != ServiceUrgency.OVERDUE) return@forEach
+            val level = st.urgency.name
+            if (prefs.getNotifiedLevel(item.id) == level) return@forEach
+            prefs.setNotifiedLevel(item.id, level)
+            val detail = when {
+                st.kmRemaining != null && st.kmRemaining <= 0 -> "${-st.kmRemaining} km overdue"
+                st.daysRemaining != null && st.daysRemaining <= 0 -> "${-st.daysRemaining} days overdue"
+                st.kmRemaining != null -> "due in ${st.kmRemaining} km"
+                st.daysRemaining != null -> "due in ${st.daysRemaining} days"
+                else -> "due"
+            }
+            val channel = if (item.category == ServiceCategory.DRIVETRAIN) CH_MAINTENANCE else CH_SERVICE
+            val prefix = if (st.urgency == ServiceUrgency.OVERDUE) "Overdue" else "Upcoming"
+            alert("$prefix: ${item.name} ($detail)", channel, speakAlert = item.category != ServiceCategory.DRIVETRAIN)
         }
     }
 
-    private fun alert(text: String) {
-        val n = Notification.Builder(this, CH_ALERT)
+    private fun alert(text: String, channel: String = CH_ALERT, speakAlert: Boolean = true) {
+        val n = Notification.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_bike)
             .setContentTitle(text)
             .setAutoCancel(true)
             .build()
         getSystemService(NotificationManager::class.java).notify(text.hashCode(), n)
-        if (prefs.voiceAlerts) speak(text)
+        if (speakAlert && prefs.voiceAlerts) speak(text)
     }
 
     private fun speak(text: String) {
@@ -285,11 +308,26 @@ class RideService : Service(), ClusterLink.Listener {
 
     private fun saveRide() {
         val (ride, last, samples) = RideStore.endRide() ?: return
-        if (last.odometerKm <= ride.startOdometerKm) return
+        val endTime = System.currentTimeMillis()
+        val tripADelta = last.tripAKm - ride.startTripAKm
+        val odoDelta = (last.odometerKm - ride.startOdometerKm).coerceAtLeast(0).toDouble()
+        val distanceKm = if (tripADelta >= 0.0 && tripADelta <= odoDelta + 2.0) tripADelta else odoDelta
         trips.saveSamples(ride.startedAt, samples)
         trips.add(
-            Trip(ride.startedAt, System.currentTimeMillis(), ride.startOdometerKm, last.odometerKm, ride.maxSpeedKmh, ride.avgSpeedKmh, ride.fuelUsed)
+            Trip(
+                id = ride.startedAt.toString(),
+                startedAt = ride.startedAt,
+                endedAt = endTime,
+                startOdometerKm = ride.startOdometerKm,
+                endOdometerKm = last.odometerKm,
+                distanceKm = distanceKm,
+                maxSpeedKmh = ride.maxSpeedKmh,
+                avgSpeedKmh = ride.avgSpeedKmh,
+                fuelUsed = ride.fuelUsed,
+                updatedAt = endTime,
+            )
         )
+        syncManager.scheduleSync()
     }
 
     @SuppressLint("MissingPermission")
@@ -347,6 +385,8 @@ class RideService : Service(), ClusterLink.Listener {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH_ONGOING, "Connection", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CH_ALERT, "Ride alerts", NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel(CH_SERVICE, "Service due", NotificationManager.IMPORTANCE_HIGH))
+        nm.createNotificationChannel(NotificationChannel(CH_MAINTENANCE, "Chain lube & care", NotificationManager.IMPORTANCE_DEFAULT))
     }
 
     private fun ongoing(text: String): Notification {
@@ -393,6 +433,8 @@ class RideService : Service(), ClusterLink.Listener {
         const val ACTION_RECONNECT = "com.ridelink.RECONNECT"
         private const val CH_ONGOING = "ongoing"
         private const val CH_ALERT = "alerts"
+        private const val CH_SERVICE = "service_alerts"
+        private const val CH_MAINTENANCE = "maintenance_alerts"
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, RideService::class.java))
