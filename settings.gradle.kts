@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "RideLink"
+rootProject.name = "Stromrider"
 include(":app")

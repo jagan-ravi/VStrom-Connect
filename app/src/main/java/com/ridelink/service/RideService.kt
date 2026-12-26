@@ -396,7 +396,7 @@ class RideService : Service(), ClusterLink.Listener {
         )
         return Notification.Builder(this, CH_ONGOING)
             .setSmallIcon(R.drawable.ic_bike)
-            .setContentTitle("RideLink")
+            .setContentTitle("Stromrider")
             .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)

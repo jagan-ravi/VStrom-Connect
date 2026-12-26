@@ -26,7 +26,7 @@
     <application
         android:allowBackup="true"
         android:icon="@drawable/ic_launcher"
-        android:label="RideLink"
+        android:label="@string/app_name"
         android:theme="@style/Theme.RideLink">
 
         <activity
@@ -47,7 +47,7 @@
         <service
             android:name=".service.PhoneNotificationListener"
             android:exported="true"
-            android:label="RideLink cluster notifications"
+            android:label="@string/notification_listener_label"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
