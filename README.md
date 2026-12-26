@@ -1,36 +1,33 @@
-# RideLink: open-source Suzuki Ride Connect alternative
+# Stromrider: open-source Suzuki Ride Connect alternative
 
-RideLink is a small, free Android app that connects to the Bluetooth instrument cluster on Suzuki two-wheelers
-sold in India. It replaces the official **Suzuki Ride Connect** app: it shows the same bike data, sends the
-same phone alerts to the cluster, and adds ride graphs and trip history. The download is 2.4 MB; the
-official app is 215 MB.
+Stromrider is a small, free Android app that connects to the Bluetooth instrument cluster on the
+**Suzuki V-Strom SX** (`BM01`). It replaces the official **Suzuki Ride Connect** app: it shows the same bike
+data, sends the same phone alerts to the cluster, and adds ride graphs and trip history. The download is
+2.4 MB; the official app is 215 MB.
 
-**Bikes:** Access 125, Access (TFT), e-ACCESS, Burgman Street / EX / TFT, Avenis, Gixxer / Gixxer SF,
-Gixxer 250 / SF 250, V-Strom SX. These are the models that have a Ride Connect cluster.
-
-> RideLink is an independent project. It is not affiliated with or endorsed by Suzuki Motor Corporation or
+> Stromrider is an independent project. It is not affiliated with or endorsed by Suzuki Motor Corporation or
 > Suzuki Motorcycle India. "Suzuki", "Ride Connect" and the model names are their owners' trademarks; they are
 > used here only to say which vehicles the app works with.
 
 ## Download
 
-Download the latest `RideLink-x.y.z.apk` from **[Releases](../../releases/latest)**, open it on your phone,
+Download the latest `Stromrider-x.y.z.apk` from **[Releases](../../releases/latest)**, open it on your phone,
 and allow installation from that source. Android 10 or newer is required.
 
 ## Setup
 
 1. Force-stop the official Ride Connect app. The cluster accepts only one phone at a time.
-2. Open RideLink and allow the permissions it asks for. Phone and contacts are optional; they give caller
+2. Open Stromrider and allow the permissions it asks for. Phone and contacts are optional; they give caller
    names on the cluster.
 3. Go to **Garage → Grant access** and allow notification access. SMS, WhatsApp and navigation need it.
 4. Turn the ignition on, then go to **Ride → Choose** and pick your cluster. Its name is 12 characters and
-   starts with `SA`, `SB` or `SC`.
+   contains `BM01` at positions 1–4 (e.g. `SBM01...`).
 
-After that, RideLink reconnects on its own whenever you turn the ignition on.
+After that, Stromrider reconnects on its own whenever you turn the ignition on.
 
 ## Features
 
-- **Live dashboard:** speed, odometer, Trip A/B, fuel bars (battery % on e-ACCESS).
+- **Live dashboard:** speed, odometer, Trip A/B, fuel bars.
 - **Ride graphs:**
   - Per ride: speed over time, time in each speed band, fuel level, distance.
   - Over time: distance per day, economy per ride, the hours you usually ride.
@@ -38,19 +35,19 @@ After that, RideLink reconnects on its own whenever you turn the ignition on.
 - **Alerts on the cluster:** calls, missed calls, SMS, WhatsApp, rider name, phone battery, signal and clock.
 - **Turn-by-turn on the cluster:** arrows, distance and ETA read from Google Maps' navigation notification.
   No map SDK is bundled.
-- **Reminders and safety:** speed alert threshold, low fuel/battery voice alert, service reminder by
+- **Reminders and safety:** speed alert threshold, low fuel voice alert, service reminder by
   odometer, last parked location.
 - **Raw packet log:** for debugging and protocol research.
 
 ## Privacy
 
-Everything stays on your phone. RideLink has no internet permission, no account and no analytics. Data is
+Everything stays on your phone. Stromrider has no internet permission, no account and no analytics. Data is
 kept in the app's private storage and deleted when you uninstall. It may be included in Android's standard
 app backup if you have that turned on.
 
 ## Why it's more stable than the official app
 
-| Official app | RideLink |
+| Official app | Stromrider |
 |---|---|
 | Finds the Bluetooth characteristics by list position (`services[3]`), which breaks on some phones | Finds them by what they do (notify or write) |
 | Sends from several threads at once with no queue, so writes get dropped | Sends everything through one ordered write queue |
