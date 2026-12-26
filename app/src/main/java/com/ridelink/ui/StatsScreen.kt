@@ -33,24 +33,21 @@ private const val LIVE = -1L
 fun StatsScreen(modifier: Modifier) {
     val ctx = LocalContext.current
     val log = remember { TripLog(ctx) }
-    val link by RideStore.link.collectAsStateWithLifecycle()
     val liveSamples by RideStore.samples.collectAsStateWithLifecycle()
-    val model by RideStore.model.collectAsStateWithLifecycle()
-    val trips = remember(link) { log.all() }
+    val trips by log.tripsFlow.collectAsStateWithLifecycle()
     var selected by remember { mutableStateOf(if (liveSamples.isNotEmpty()) LIVE else trips.firstOrNull()?.startedAt ?: LIVE) }
     val samples = if (selected == LIVE) liveSamples else remember(selected) { log.loadSamples(selected) }
     val chipFmt = remember { SimpleDateFormat("d MMM HH:mm", Locale.getDefault()) }
-    val unit = if (model.isEv) "km/kWh" else "km/l"
 
-    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // ------------------------------------------------ overview tiles
         val totalKm = trips.sumOf { it.distanceKm }
         val totalFuel = trips.sumOf { it.fuelUsed }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Stat("Total", "$totalKm km", Modifier.weight(1f))
+            Stat("Total", formatKm(totalKm), Modifier.weight(1f))
             Stat("Rides", trips.size.toString(), Modifier.weight(1f))
             Stat("Top speed", "${trips.maxOfOrNull { it.maxSpeedKmh } ?: 0} km/h", Modifier.weight(1f))
-            Stat("Economy", if (totalFuel > 0.01) "%.1f".format(Locale.US, totalKm / totalFuel) else "--", Modifier.weight(1f))
+            Stat("Economy", if (totalFuel > 0.01 && totalKm > 0.5) "%.1f".format(Locale.US, totalKm / totalFuel) else "--", Modifier.weight(1f))
         }
 
         // ------------------------------------------------ one ride
@@ -88,9 +85,8 @@ fun StatsScreen(modifier: Modifier) {
         }
 
         val levels = samples.map { it.levelPercent.toFloat() }
-        val levelName = if (model.isEv) "Battery" else "Fuel"
-        ChartCard("$levelName level", if (levels.isNotEmpty()) "${levels.first().toInt()}% → ${levels.last().toInt()}%" else "From the cluster's gauge") {
-            LineChart(minutes, levels, minFmt, { "${it.toInt()}%" }, tipFmt = { x, y -> "${"%.1f".format(Locale.US, x)} min · ${y.toInt()}%" }, yMaxHint = 100f, step = !model.isEv)
+        ChartCard("Fuel level", if (levels.isNotEmpty()) "${levels.first().toInt()}% → ${levels.last().toInt()}%" else "From the cluster's gauge") {
+            LineChart(minutes, levels, minFmt, { "${it.toInt()}%" }, tipFmt = { x, y -> "${"%.1f".format(Locale.US, x)} min · ${y.toInt()}%" }, yMaxHint = 100f, step = true)
         }
 
         val km = samples.map { (it.odometerKm - (samples.firstOrNull()?.odometerKm ?: 0)).toFloat() }
@@ -113,10 +109,10 @@ fun StatsScreen(modifier: Modifier) {
         val econTrips = trips.filter { it.economy != null }.take(20).reversed()
         val econ = econTrips.map { it.economy!!.toFloat() }
         val econAvg = if (econ.isEmpty()) null else econ.average().toFloat()
-        ChartCard("Economy per ride", econAvg?.let { "Average %.1f %s over %d rides".format(Locale.US, it, unit, econ.size) } ?: "Needs rides with fuel data") {
+        ChartCard("Economy per ride", econAvg?.let { "Average %.1f km/l over %d rides".format(Locale.US, it, econ.size) } ?: "Needs rides with fuel data") {
             LineChart(
                 econ.indices.map { it.toFloat() + 1 }, econ, { "#${it.toInt()}" }, { "%.0f".format(Locale.US, it) },
-                tipFmt = { x, y -> "${chipFmt.format(Date(econTrips[x.toInt() - 1].startedAt))} · ${"%.1f".format(Locale.US, y)} $unit" },
+                tipFmt = { x, y -> "${chipFmt.format(Date(econTrips[x.toInt() - 1].startedAt))} · ${"%.1f".format(Locale.US, y)} km/l" },
                 reference = econAvg, referenceLabel = "avg", showDots = true,
             )
         }

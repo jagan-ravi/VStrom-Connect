@@ -8,24 +8,24 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
-import com.ridelink.ui.GarageScreen
-import com.ridelink.ui.LogScreen
-import com.ridelink.ui.RideScreen
-import com.ridelink.ui.StatsScreen
-import com.ridelink.ui.TripsScreen
+import com.ridelink.cloud.FirebaseSyncManager
+import com.ridelink.ui.DashboardScreen
+import com.ridelink.ui.ServiceScreen
+import com.ridelink.ui.SettingsScreen
+import com.ridelink.ui.TripsHubScreen
+import com.ridelink.ui.theme.RideLinkTheme
+
+private data class NavTab(val label: String, val iconRes: Int)
 
 class MainActivity : ComponentActivity() {
 
@@ -34,6 +34,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        FirebaseSyncManager.get(this)
         if (BuildConfig.DEBUG) DemoData.seedIfEmpty(this)
         permissions.launch(
             arrayOf(
@@ -46,31 +47,35 @@ class MainActivity : ComponentActivity() {
                 Manifest.permission.READ_CONTACTS,
             )
         )
+        val tabs = listOf(
+            NavTab("Dashboard", R.drawable.ic_nav_dashboard),
+            NavTab("Trips", R.drawable.ic_nav_trips),
+            NavTab("Service", R.drawable.ic_nav_service),
+            NavTab("Settings", R.drawable.ic_nav_settings),
+        )
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF64B5F6), background = Color.Black, surface = Color(0xFF121212))) {
+            RideLinkTheme {
                 var tab by rememberSaveable { mutableIntStateOf(0) }
-                val tabs = listOf("Ride", "Stats", "Trips", "Garage", "Log")
                 Scaffold(
                     bottomBar = {
                         NavigationBar {
-                            tabs.forEachIndexed { i, label ->
+                            tabs.forEachIndexed { i, navTab ->
                                 NavigationBarItem(
                                     selected = tab == i,
                                     onClick = { tab = i },
-                                    icon = { Icon(painterResource(R.drawable.ic_bike), null) },
-                                    label = { Text(label) },
+                                    icon = { Icon(painterResource(navTab.iconRes), contentDescription = navTab.label) },
+                                    label = { Text(navTab.label) },
                                 )
                             }
                         }
                     },
                 ) { pad ->
-                    val m = Modifier.padding(pad)
+                    val m = Modifier.padding(bottom = pad.calculateBottomPadding())
                     when (tab) {
-                        0 -> RideScreen(m)
-                        1 -> StatsScreen(m)
-                        2 -> TripsScreen(m)
-                        3 -> GarageScreen(m)
-                        else -> LogScreen(m)
+                        0 -> DashboardScreen(m, onOpenService = { tab = 2 })
+                        1 -> TripsHubScreen(m)
+                        2 -> ServiceScreen(m)
+                        else -> SettingsScreen(m)
                     }
                 }
             }
