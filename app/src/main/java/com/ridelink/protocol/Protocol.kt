@@ -60,8 +60,11 @@ object Protocol {
         val tripBKm: Double,
         /** Fuel bars 0..6. */
         val fuelBars: Int,
-        /** Raw 24-bit fuel consumption counter (bytes 25..27). */
-        val consumptionRaw: Int,
+        /** Engine temperature in °C from byte 25 (confirmed on V-STROM SX hardware), or null if 0xFF/invalid. */
+        val engineTempC: Int?,
+        /** Bytes 26..27 fuel consumption counter, or null when the cluster reports 0xFF 0xFF (unused). */
+        val consumptionRaw: Int?,
+        /** Byte 23 (observed constant 0x59 / 'Y' on V-STROM SX). */
         val unknownByte23: Int,
     )
 
@@ -78,6 +81,12 @@ object Protocol {
         val s = String(raw, Charsets.ISO_8859_1)
         fun num(a: Int, b: Int) = s.substring(a, b).trim().toIntOrNull() ?: 0
         val fuelByte = raw[24].toInt() and 0xFF
+        val tempByte = raw[25].toInt() and 0xFF
+        val b26 = raw[26].toInt() and 0xFF
+        val b27 = raw[27].toInt() and 0xFF
+        // On V-STROM SX hardware, byte 25 is engine temperature (°C) and bytes 26..27 are 0xFF 0xFF when unused.
+        val engineTempC = tempByte.takeIf { it in 0..200 }
+        val consumptionRaw = if (b26 == 0xFF && b27 == 0xFF) null else (b26 shl 8) or b27
         return Parsed.Status(
             ClusterStatus(
                 speedKmh = num(2, 5),
@@ -85,14 +94,15 @@ object Protocol {
                 tripAKm = num(11, 17) / 10.0,
                 tripBKm = num(17, 23) / 10.0,
                 fuelBars = if (fuelByte in '1'.code..'6'.code) fuelByte - '0'.code else 0,
-                consumptionRaw = ((raw[25].toInt() and 0xFF) shl 16) or ((raw[26].toInt() and 0xFF) shl 8) or (raw[27].toInt() and 0xFF),
+                engineTempC = engineTempC,
+                consumptionRaw = consumptionRaw,
                 unknownByte23 = raw[23].toInt() and 0xFF,
             )
         )
     }
 
-    /** Fuel litres represented by one consumption counter value (13.11 fixed-point / 10). */
-    fun consumptionUnits(raw: Int): Double = ((raw shr 11) + (raw and 0x7FF) / 2048.0) / 10.0
+    /** Fuel litres represented by bytes 26..27 (when cluster provides non-0xFF consumption data). */
+    fun consumptionUnits(raw: Int): Double = raw / 2048.0 / 10.0
 
     // ---------------------------------------------------------------- TX
 
