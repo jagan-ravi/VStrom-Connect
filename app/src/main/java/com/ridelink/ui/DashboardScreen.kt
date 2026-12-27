@@ -362,10 +362,24 @@ fun DashboardScreen(
                     modifier = Modifier.weight(1f),
                     onClick = { loggingMetric = HealthMetric.BATTERY_VOLTAGE },
                 )
+                val liveTemp = status?.engineTempC
+                val displayTempValue = when {
+                    liveTemp != null -> "$liveTemp °C"
+                    prefs.lastEngineTempC >= 0 -> "${prefs.lastEngineTempC} °C"
+                    lastTemp != null -> "${lastTemp.value.toInt()} °C"
+                    else -> "--"
+                }
+                val displayTempLabel = if (liveTemp != null || prefs.lastEngineTempC >= 0) "Engine temp" else "Engine temp (Manual)"
+                val displayTempSub = when {
+                    liveTemp != null -> "Cluster live"
+                    prefs.lastEngineTempC >= 0 -> "Last recorded"
+                    lastTemp != null -> "${dateFmt.format(Date(lastTemp.timestamp))} · ${lastTemp.odometerKm} km"
+                    else -> "Awaiting cluster"
+                }
                 MetricTile(
-                    label = "Engine temp (Manual)",
-                    value = lastTemp?.let { "${it.value.toInt()} °C" } ?: "Log check",
-                    subtitle = lastTemp?.let { "${dateFmt.format(Date(it.timestamp))} · ${it.odometerKm} km" } ?: "Tap to record temp",
+                    label = displayTempLabel,
+                    value = displayTempValue,
+                    subtitle = displayTempSub,
                     iconRes = R.drawable.ic_thermostat,
                     modifier = Modifier.weight(1f),
                     onClick = { loggingMetric = HealthMetric.ENGINE_TEMP },

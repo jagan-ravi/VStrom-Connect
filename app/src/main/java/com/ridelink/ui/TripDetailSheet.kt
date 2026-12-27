@@ -209,45 +209,63 @@ fun TripDetailSheet(
                 }
 
                 TripMetric.TEMP -> {
-                    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-                    ChartCard(
-                        title = "Engine temperature (Manual)",
-                        summary = when (tempLogs.size) {
-                            0 -> "No manual temp checks logged near this trip"
-                            1 -> "${tempLogs.first().value.toInt()} °C at ${timeFmt.format(Date(tempLogs.first().timestamp))}"
-                            else -> "${tempLogs.minOf { it.value }.toInt()}–${tempLogs.maxOf { it.value }.toInt()} °C (${tempLogs.size} checks)"
-                        },
-                    ) {
-                        when {
-                            tempLogs.size >= 2 -> {
-                                val t0 = tempLogs.first().timestamp
-                                val xs = tempLogs.map { (it.timestamp - t0) / 60_000f }
-                                val ys = tempLogs.map { it.value.toFloat() }
-                                LineChart(
-                                    xs = xs,
-                                    ys = ys,
-                                    xFmt = minFmt,
-                                    yFmt = { "${it.toInt()}°" },
-                                    tipFmt = { x, y -> "${"%.0f".format(Locale.US, x)} min · ${y.toInt()} °C" },
-                                    showDots = true,
-                                )
-                            }
-                            tempLogs.size == 1 -> {
-                                val only = tempLogs.first()
-                                Text(
-                                    "${only.value.toInt()} °C recorded at ${only.odometerKm} km" +
-                                        (only.notes.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    modifier = Modifier.padding(vertical = 20.dp),
-                                )
-                            }
-                            else -> {
-                                Text(
-                                    "Engine temperature is currently logged manually until verified from a V-Strom SX BLE capture. You can log a reading on the Dashboard or export packet bytes from Settings → Raw packet log.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = cs.onSurfaceVariant,
-                                    modifier = Modifier.padding(vertical = 16.dp),
-                                )
+                    val tempSamples = samples.filter { it.engineTempC != null }
+                    if (tempSamples.size >= 2) {
+                        val tXs = tempSamples.map { it.tMs / 60_000f }
+                        val tYs = tempSamples.map { it.engineTempC!!.toFloat() }
+                        ChartCard(
+                            title = "Engine temperature",
+                            summary = "${tempSamples.minOf { it.engineTempC!! }}–${tempSamples.maxOf { it.engineTempC!! }} °C · peak ${tempSamples.maxOf { it.engineTempC!! }} °C (cluster)",
+                        ) {
+                            LineChart(
+                                xs = tXs,
+                                ys = tYs,
+                                xFmt = minFmt,
+                                yFmt = { "${it.toInt()}°" },
+                                tipFmt = { x, y -> "${"%.1f".format(Locale.US, x)} min · ${y.toInt()} °C" },
+                            )
+                        }
+                    } else {
+                        val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+                        ChartCard(
+                            title = "Engine temperature (Manual)",
+                            summary = when (tempLogs.size) {
+                                0 -> "No temperature samples recorded for this trip"
+                                1 -> "${tempLogs.first().value.toInt()} °C at ${timeFmt.format(Date(tempLogs.first().timestamp))}"
+                                else -> "${tempLogs.minOf { it.value }.toInt()}–${tempLogs.maxOf { it.value }.toInt()} °C (${tempLogs.size} checks)"
+                            },
+                        ) {
+                            when {
+                                tempLogs.size >= 2 -> {
+                                    val t0 = tempLogs.first().timestamp
+                                    val xs = tempLogs.map { (it.timestamp - t0) / 60_000f }
+                                    val ys = tempLogs.map { it.value.toFloat() }
+                                    LineChart(
+                                        xs = xs,
+                                        ys = ys,
+                                        xFmt = minFmt,
+                                        yFmt = { "${it.toInt()}°" },
+                                        tipFmt = { x, y -> "${"%.0f".format(Locale.US, x)} min · ${y.toInt()} °C" },
+                                        showDots = true,
+                                    )
+                                }
+                                tempLogs.size == 1 -> {
+                                    val only = tempLogs.first()
+                                    Text(
+                                        "${only.value.toInt()} °C recorded at ${only.odometerKm} km" +
+                                            (only.notes.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        modifier = Modifier.padding(vertical = 20.dp),
+                                    )
+                                }
+                                else -> {
+                                    Text(
+                                        "No live or manual engine temperature samples were recorded during this trip.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = cs.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 16.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -286,6 +304,8 @@ fun loadStitchedSamples(log: TripLog, legs: List<Trip>): List<RideStore.Sample> 
                     odometerKm = maxOf(lastOdo, pt.odometerKm),
                     levelPercent = pt.levelPercent,
                     fuelUsed = fuelOffset + pt.fuelUsed,
+                    distanceKm = pt.distanceKm,
+                    engineTempC = pt.engineTempC,
                 )
             }
             timeOffset += (s.last().tMs + RideStore.SAMPLE_MS)

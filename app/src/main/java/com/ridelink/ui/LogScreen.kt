@@ -73,7 +73,7 @@ fun LogScreen(modifier: Modifier = Modifier) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Telemetry verification", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "Incoming 0x37 frames highlight bytes [23], [25], [26], [27] (dec) so we can verify engine temperature & battery voltage from your V-Strom SX.",
+                    "Incoming 0x37 frames decode b[25] as engine temperature (°C) and show b[23], b[26], b[27] (dec) to inspect fuel/status bytes on longer rides.",
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant,
                 )
@@ -148,5 +148,5 @@ fun LogScreen(modifier: Modifier = Modifier) {
 private fun candidateBytes(raw: ByteArray): String? {
     if (raw.size != 30 || raw[1] != '7'.code.toByte()) return null
     fun u(i: Int) = raw[i].toInt() and 0xFF
-    return "b[23]=${u(23)}  b[25]=${u(25)}  b[26]=${u(26)}  b[27]=${u(27)}"
+    return "temp=${u(25)}°C  b[23]=${u(23)}  b[26]=${u(26)}  b[27]=${u(27)}"
 }
