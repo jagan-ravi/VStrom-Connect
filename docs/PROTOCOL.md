@@ -405,9 +405,10 @@ any other `bArr[1]` value or any other length.
 | 5–10 | 6 | Odometer, km | ASCII digits, leading zeros stripped | `HomeScreen:274`, `D:1572`, saved as `odometer_value` |
 | 11–16 | 6 | Trip A, `ddddd.d` (insert `.` before the last digit) | ASCII | `D:1581`, `D.H()`, `RouteActivity:287` "TripA" |
 | 17–22 | 6 | Trip B, same format | ASCII | `D:1582` |
-| 23 | 1 | **Not parsed by the app** (`substring(24,25)` and `(25,27)` are computed then discarded) | ? | [?] |
+| 23 | 1 | **Not parsed by the app** (`0x59` / `'Y'` constant on V-Strom SX capture `stromrider-log-20261227-1208.txt`) | ASCII / ? | [?] |
 | 24 | 1 | Fuel level bars `'0'..'6'` (`'1'`→1 … `'6'`→6, anything else 0). Also `byte-64` is computed as a % (EV battery SoC on e-ACCESS, i.e. 0x40 + SoC) [I] | ASCII / bin | `HomeScreen:282-301`, `D:1585-1606` |
-| 25–27 | 3 | 24-bit big-endian fuel/energy consumption value `v` | binary | see below |
+| 25 | 1 | **Hardware-verified on V-Strom SX (62 frames):** Engine temperature in `°C` (unsigned, observed `29°C` cold start → `64°C` → `60°C` idle → `66°C` riding). Also matches `mrwick1/suzuki-connect-re` (Gixxer SF 150) | uint8 | **[C] live log** |
+| 26–27 | 2 | `0xFF 0xFF` across all 62 V-Strom SX frames (no fuel consumption delta reported in 0.4 km capture). Original APK treats `[25..27]` as a 24-bit consumption counter, which falsely feeds temperature into fuel used | binary / unused | [?] |
 | 28 | 1 | checksum (same rule incl. `K.g`) | | |
 | 29 | 1 | 0x7F | | |
 
