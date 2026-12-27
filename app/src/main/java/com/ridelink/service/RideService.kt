@@ -150,11 +150,19 @@ class RideService : Service(), ClusterLink.Listener {
             is Protocol.Parsed.Status -> {
                 RideStore.log(false, bytes, "cluster")
                 val s = p.status
-                val delta = lastConsumption?.let { prev -> if (s.consumptionRaw != prev) Protocol.consumptionUnits(s.consumptionRaw) else 0.0 } ?: 0.0
-                lastConsumption = s.consumptionRaw
+                val rawCons = s.consumptionRaw
+                val delta = if (rawCons != null) {
+                    val prev = lastConsumption
+                    lastConsumption = rawCons
+                    if (prev != null && rawCons != prev) Protocol.consumptionUnits(rawCons) else 0.0
+                } else {
+                    lastConsumption = null
+                    0.0
+                }
                 RideStore.onStatus(s, delta)
                 if (s.odometerKm > 0) prefs.lastOdometerKm = s.odometerKm
                 prefs.lastFuelBars = s.fuelBars
+                s.engineTempC?.let { prefs.lastEngineTempC = it }
                 prefs.touchProfile()
                 checkAlerts(s)
             }
