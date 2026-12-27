@@ -40,7 +40,8 @@ object DemoData {
                     dist += speed * 2 / 3600.0
                     fuel += speed * 2 / 3600.0 / 34.0
                     if (i % 300 == 299 && level > 17) level -= 17
-                    samples += RideStore.Sample(t, speed, (odo + dist).toInt(), level, fuel, dist)
+                    val temp = (30 + 55 * (1.0 - kotlin.math.exp(-i / 120.0)) + rnd.nextInt(-2, 3)).toInt().coerceIn(28, 92)
+                    samples += RideStore.Sample(t, speed, (odo + dist).toInt(), level, fuel, dist, temp)
                 }
                 val id = "demo-$start"
                 seededIds += id

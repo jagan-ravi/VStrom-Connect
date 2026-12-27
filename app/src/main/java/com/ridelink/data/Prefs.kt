@@ -58,6 +58,11 @@ class Prefs(context: Context) {
         get() = p.getInt("last_fuel_bars", -1)
         set(v) = p.edit { putInt("last_fuel_bars", v) }
 
+    /** -1 = no live cluster engine temp received yet. */
+    var lastEngineTempC: Int
+        get() = p.getInt("last_engine_temp_c", -1)
+        set(v) = p.edit { putInt("last_engine_temp_c", v) }
+
     var parkedLat: Double?
         get() = p.getString("parked_lat", null)?.toDoubleOrNull()
         set(v) = p.edit { putString("parked_lat", v?.toString()) }

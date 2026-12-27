@@ -288,11 +288,13 @@ class TripLog(context: Context) {
     private fun samplesFile(startedAt: Long) =
         File(File(file.parentFile, "rides").apply { mkdirs() }, "$startedAt.csv")
 
-    /** Per-ride time series as compact CSV: t_ms,speed,odometer,level,fuel_used,distance_km. */
+    /** Per-ride time series as compact CSV: t_ms,speed,odometer,level,fuel_used,distance_km,engine_temp_c. */
     fun saveSamples(startedAt: Long, samples: List<RideStore.Sample>) {
         if (samples.isEmpty()) return
         samplesFile(startedAt).writeText(
-            samples.joinToString("\n") { "${it.tMs},${it.speedKmh},${it.odometerKm},${it.levelPercent},${it.fuelUsed},${it.distanceKm}" }
+            samples.joinToString("\n") {
+                "${it.tMs},${it.speedKmh},${it.odometerKm},${it.levelPercent},${it.fuelUsed},${it.distanceKm},${it.engineTempC ?: ""}"
+            }
         )
     }
 
@@ -309,6 +311,7 @@ class TripLog(context: Context) {
                 levelPercent = c[3].toInt(),
                 fuelUsed = c[4].toDouble(),
                 distanceKm = c.getOrNull(5)?.toDoubleOrNull() ?: 0.0,
+                engineTempC = c.getOrNull(6)?.toIntOrNull(),
             )
         }
     }

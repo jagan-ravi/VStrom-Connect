@@ -40,6 +40,7 @@ object RideStore {
         val levelPercent: Int,
         val fuelUsed: Double,
         val distanceKm: Double = 0.0,
+        val engineTempC: Int? = null,
     )
 
     data class EndedRide(val ride: LiveRide, val last: Protocol.ClusterStatus, val samples: List<Sample>)
@@ -112,7 +113,7 @@ object RideStore {
             val tripADelta = s.tripAKm - r.startTripAKm
             val odoDelta = (s.odometerKm - r.startOdometerKm).coerceAtLeast(0).toDouble()
             val dist = if (tripADelta >= 0.0 && tripADelta <= odoDelta + 2.0) tripADelta else odoDelta
-            _samples.update { it + Sample(t, s.speedKmh, s.odometerKm, level, r.fuelUsed, dist) }
+            _samples.update { it + Sample(t, s.speedKmh, s.odometerKm, level, r.fuelUsed, dist, s.engineTempC) }
         }
     }
 
