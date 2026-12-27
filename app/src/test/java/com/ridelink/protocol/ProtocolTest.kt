@@ -2,6 +2,7 @@ package com.ridelink.protocol
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -19,16 +20,29 @@ class ProtocolTest {
 
     @Test
     fun parsesClusterStatus() {
-        // type '7', speed 042, odo 012345, tripA 00123.4, tripB 00056.7, byte23 '0', fuel '4', consumption 0x000801
-        val f = statusFrame("7042012345001234000567045")
-        f[25] = 0; f[26] = 0x08; f[27] = 0x01
+        // Real captured V-STROM SX frame: spd=000, odo=018522, tripA=01726.8, tripB=02779.6, b23='Y', fuel='4', temp=66C, b26=FF, b27=FF
+        val hex = "A5 37 30 30 30 30 31 38 35 32 32 30 31 37 32 36 38 30 32 37 37 39 36 59 34 42 FF FF 3D 7F"
+        val f = hex.split(" ").map { it.toInt(16).toByte() }.toByteArray()
+        val s = (Protocol.parse(f) as Protocol.Parsed.Status).status
+        assertEquals(0, s.speedKmh)
+        assertEquals(18522, s.odometerKm)
+        assertEquals(1726.8, s.tripAKm, 1e-9)
+        assertEquals(2779.6, s.tripBKm, 1e-9)
+        assertEquals(4, s.fuelBars)
+        assertEquals(66, s.engineTempC)
+        assertNull(s.consumptionRaw)
+        assertEquals(0x59, s.unknownByte23)
+    }
+
+    @Test
+    fun parsesOptionalFuelCounterWhenNotFF() {
+        val f = statusFrame("7042012345001234000567Y4")
+        f[25] = 85 // 85 °C engine temp
+        f[26] = 0x08
+        f[27] = 0x01
         f[28] = Protocol.checksum(f)
         val s = (Protocol.parse(f) as Protocol.Parsed.Status).status
-        assertEquals(42, s.speedKmh)
-        assertEquals(12345, s.odometerKm)
-        assertEquals(123.4, s.tripAKm, 1e-9)
-        assertEquals(56.7, s.tripBKm, 1e-9)
-        assertEquals(4, s.fuelBars)
+        assertEquals(85, s.engineTempC)
         assertEquals(0x0801, s.consumptionRaw)
     }
 
