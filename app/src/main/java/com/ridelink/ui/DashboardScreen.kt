@@ -1,6 +1,10 @@
 package com.ridelink.ui
 
+import android.app.Activity
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -54,6 +58,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ridelink.R
+import com.ridelink.ble.CompanionHelper
 import com.ridelink.ble.FoundDevice
 import com.ridelink.ble.Scanner
 import com.ridelink.data.HealthLogStore
@@ -96,7 +101,43 @@ fun DashboardScreen(
     val healthLogs by healthStore.logs.collectAsStateWithLifecycle()
 
     var scanning by remember { mutableStateOf(false) }
+    var pairError by remember { mutableStateOf<String?>(null) }
+    var osWatching by remember(link, prefs.deviceAddress) { mutableStateOf(CompanionHelper.isObservingActive(ctx)) }
     var loggingMetric by remember { mutableStateOf<HealthMetric?>(null) }
+
+    val companionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val associated = CompanionHelper.handleAssociationResult(ctx, result.data)
+            if (associated != null) {
+                pairError = null
+                osWatching = CompanionHelper.isObservingActive(ctx)
+                RideService.reconnect(ctx)
+            } else {
+                pairError = "Could not read paired cluster info. Try manual scan."
+            }
+        }
+    }
+
+    fun startPairFlow() {
+        pairError = null
+        if (CompanionHelper.isSupported()) {
+            CompanionHelper.associate(
+                context = ctx,
+                deviceAddress = null,
+                onIntentSender = { sender ->
+                    companionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                },
+                onError = { err ->
+                    pairError = err
+                    scanning = true
+                },
+            )
+        } else {
+            scanning = true
+        }
+    }
 
     val currentOdo = status?.odometerKm?.takeIf { it > 0 } ?: prefs.lastOdometerKm
     val fuelBars = status?.fuelBars ?: prefs.lastFuelBars
@@ -131,7 +172,11 @@ fun DashboardScreen(
                     Column {
                         Text(Model.NAME, style = MaterialTheme.typography.titleLarge)
                         val subtitle = when (val l = link) {
-                            RideStore.Link.Idle -> if (prefs.deviceName != null) "Ready · ${prefs.deviceName}" else "No bike paired"
+                            RideStore.Link.Idle -> when {
+                                prefs.deviceName != null && osWatching -> "Auto-connect · ${prefs.deviceName}"
+                                prefs.deviceName != null -> "Ready · ${prefs.deviceName}"
+                                else -> "No bike paired"
+                            }
                             RideStore.Link.Scanning -> "Scanning…"
                             is RideStore.Link.Connecting -> "Connecting to ${l.name}…"
                             is RideStore.Link.Reconnecting -> "Reconnecting (try ${l.attempt})…"
@@ -150,7 +195,7 @@ fun DashboardScreen(
                         content = pillContent,
                         onClick = {
                             if (connected) RideService.stop(ctx)
-                            else if (prefs.deviceAddress == null) scanning = true
+                            else if (prefs.deviceAddress == null) startPairFlow()
                             else RideService.start(ctx)
                         },
                     )
@@ -432,10 +477,18 @@ fun DashboardScreen(
             }
 
             if (link == RideStore.Link.Idle) {
-                OutlinedButton(onClick = { scanning = true }, modifier = Modifier.fillMaxWidth()) {
+                pairError?.let { err ->
+                    Text(err, style = MaterialTheme.typography.bodySmall, color = cs.error)
+                }
+                OutlinedButton(onClick = { startPairFlow() }, modifier = Modifier.fillMaxWidth()) {
                     Icon(painterResource(R.drawable.ic_bluetooth), null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(if (prefs.deviceName != null) "Change bike (${prefs.deviceName})" else "Choose V-Strom SX cluster")
+                }
+                if (CompanionHelper.isSupported()) {
+                    TextButton(onClick = { scanning = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                        Text("Manual BLE scan (show all devices)")
+                    }
                 }
             }
 
@@ -447,8 +500,11 @@ fun DashboardScreen(
         ScanDialog(
             ctx = ctx,
             onPick = { d ->
+                val changed = prefs.deviceAddress != null && !prefs.deviceAddress.equals(d.address, ignoreCase = true)
+                if (changed) CompanionHelper.disassociateAndForget(ctx)
                 prefs.deviceAddress = d.address
                 prefs.deviceName = d.name
+                osWatching = CompanionHelper.isObservingActive(ctx)
                 scanning = false
                 RideService.reconnect(ctx)
             },

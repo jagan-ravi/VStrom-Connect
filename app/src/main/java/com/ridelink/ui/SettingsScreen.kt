@@ -1,8 +1,12 @@
 package com.ridelink.ui
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -28,6 +33,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -46,12 +52,14 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ridelink.R
+import com.ridelink.ble.CompanionHelper
 import com.ridelink.cloud.FirebaseSyncManager
 import com.ridelink.data.Prefs
 import com.ridelink.service.RideService
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,9 +72,38 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
 
     var name by remember { mutableStateOf(prefs.riderName) }
     var speedAlert by remember { mutableFloatStateOf(prefs.speedAlertKmh.toFloat()) }
+    var autoConnect by remember { mutableStateOf(prefs.autoConnectEnabled) }
+    var osAssociated by remember { mutableStateOf(CompanionHelper.isAssociated(ctx)) }
+    var osObserving by remember { mutableStateOf(CompanionHelper.isObservingActive(ctx)) }
+    var autoConnectError by remember { mutableStateOf<String?>(null) }
+    var fuelCal by remember { mutableStateOf(prefs.loadFuelCalibration()) }
     var showPacketLog by remember { mutableStateOf(false) }
     val listenerOn = NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
     val cs = MaterialTheme.colorScheme
+
+    val companionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val associated = CompanionHelper.handleAssociationResult(ctx, result.data)
+            autoConnectError = if (associated != null) null else "Could not complete auto-connect pairing."
+        }
+        osAssociated = CompanionHelper.isAssociated(ctx)
+        osObserving = CompanionHelper.isObservingActive(ctx)
+        autoConnect = prefs.autoConnectEnabled
+    }
+
+    fun launchAssociateForSavedBike() {
+        autoConnectError = null
+        CompanionHelper.associate(
+            context = ctx,
+            deviceAddress = prefs.deviceAddress,
+            onIntentSender = { sender ->
+                companionLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            },
+            onError = { err -> autoConnectError = err },
+        )
+    }
 
     Scaffold(
         modifier = modifier,
@@ -164,14 +201,90 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
                 shape = MaterialTheme.shapes.medium,
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(prefs.deviceName ?: "No bike paired", style = MaterialTheme.typography.titleSmall)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(prefs.deviceName ?: "No bike paired", style = MaterialTheme.typography.titleSmall)
+                        if (prefs.deviceAddress != null) {
+                            val (pill, bg, fg) = when {
+                                !CompanionHelper.isSupported() -> Triple("Manual only", cs.secondaryContainer, cs.onSecondaryContainer)
+                                osObserving -> Triple("OS auto-connect", cs.tertiaryContainer, cs.onTertiaryContainer)
+                                osAssociated -> Triple("Paused", cs.secondaryContainer, cs.onSecondaryContainer)
+                                else -> Triple("Not associated", cs.secondaryContainer, cs.onSecondaryContainer)
+                            }
+                            StatusPill(pill, bg, fg)
+                        }
+                    }
                     Text("Last odometer: ${prefs.lastOdometerKm} km", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    if (CompanionHelper.isSupported()) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Auto-connect when bike turns on", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Uses Android OS presence watching for low battery drain.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = cs.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = autoConnect,
+                                onCheckedChange = { enabled ->
+                                    autoConnect = enabled
+                                    prefs.autoConnectEnabled = enabled
+                                    autoConnectError = null
+                                    if (enabled) {
+                                        if (prefs.deviceAddress != null && !CompanionHelper.isAssociated(ctx)) {
+                                            launchAssociateForSavedBike()
+                                        } else {
+                                            CompanionHelper.startObserving(ctx)
+                                        }
+                                    } else {
+                                        CompanionHelper.stopObserving(ctx)
+                                    }
+                                    osAssociated = CompanionHelper.isAssociated(ctx)
+                                    osObserving = CompanionHelper.isObservingActive(ctx)
+                                },
+                            )
+                        }
+                        if (prefs.deviceAddress != null && !osAssociated) {
+                            Button(onClick = { launchAssociateForSavedBike() }) {
+                                Text("Enable OS auto-connect")
+                            }
+                        }
+                        autoConnectError?.let { err ->
+                            Text(err, style = MaterialTheme.typography.bodySmall, color = cs.error)
+                        }
+                    } else {
+                        Text(
+                            "OS-managed auto-connect requires Android 12 or newer.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = cs.onSurfaceVariant,
+                        )
+                    }
                     if (prefs.deviceName != null) {
                         OutlinedButton(onClick = {
                             RideService.stop(ctx)
-                            prefs.deviceAddress = null
-                            prefs.deviceName = null
+                            CompanionHelper.disassociateAndForget(ctx)
+                            osAssociated = false
+                            osObserving = false
                         }) { Text("Forget bike") }
+                    }
+                    HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Fuel estimator calibration", style = MaterialTheme.typography.bodyMedium)
+                            val calText = if (fuelCal.verifiedDrops == 0) {
+                                val anchorNote = if (fuelCal.anchorBars >= 0) " · anchor ${fuelCal.anchorBars}/6 bars" else ""
+                                "Uncalibrated (1.00×)$anchorNote"
+                            } else {
+                                "${fuelCal.lastStatus.label} · ${"%.2f".format(Locale.US, fuelCal.factor)}× (${fuelCal.verifiedDrops} drop(s), ${"%+.1f".format(Locale.US, fuelCal.lastErrorPct)}%)"
+                            }
+                            Text(calText, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                        }
+                        if (fuelCal.verifiedDrops > 0 || fuelCal.anchorBars >= 0) {
+                            TextButton(onClick = {
+                                prefs.resetFuelCalibration()
+                                fuelCal = prefs.loadFuelCalibration()
+                            }) { Text("Reset") }
+                        }
                     }
                 }
             }
