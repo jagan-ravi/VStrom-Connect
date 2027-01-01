@@ -53,8 +53,8 @@ class MaintenanceAndTripsTest {
         val fallback = RangeCalculator.estimate(fuelBars = 3, trips = emptyList())
         assertNotNull(fallback)
         assertTrue(fallback!!.isBaselineEstimate)
-        assertEquals(6.0, fallback.fuelLitres, 1e-6)
-        assertEquals(204, fallback.estimatedKm) // 6 L * 34 km/l
+        assertEquals(5.8, fallback.fuelLitres, 1e-6)
+        assertEquals(197, fallback.estimatedKm) // 5.8 L * 34 km/l
 
         val trips = listOf(
             Trip(1000, 2000, 100, 140, 80, 40, fuelUsed = 1.0, distanceKm = 40.0),
@@ -63,7 +63,7 @@ class MaintenanceAndTripsTest {
         assertFalse(computed.isBaselineEstimate)
         assertEquals(40.0, computed.mileageKmpl, 1e-6)
         assertEquals("avg", computed.sourceLabel)
-        assertEquals(240, computed.estimatedKm)
+        assertEquals(232, computed.estimatedKm) // 5.8 L * 40 km/l
     }
 
     @Test
@@ -78,7 +78,7 @@ class MaintenanceAndTripsTest {
         val range = RangeCalculator.estimate(fuelBars = 3, trips = emptyList(), liveSamples = samples)!!
         assertEquals("last 1 km", range.sourceLabel)
         assertEquals(50.0, range.mileageKmpl, 1e-6)
-        assertEquals(300, range.estimatedKm) // 6.0 L * 50 km/l
+        assertEquals(290, range.estimatedKm) // 5.8 L * 50 km/l
     }
 
     @Test
