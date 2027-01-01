@@ -29,6 +29,16 @@ class Prefs(context: Context) {
         get() = p.getString("paired_address", null)
         set(v) = p.edit { putString("paired_address", v) }
 
+    /** CompanionDeviceManager association ID on Android 13+ (-1 if not associated). */
+    var companionAssociationId: Int
+        get() = p.getInt("companion_association_id", -1)
+        set(v) = p.edit { putInt("companion_association_id", v) }
+
+    /** Use Android OS Companion Device presence observation to auto-connect on ignition. */
+    var autoConnectEnabled: Boolean
+        get() = p.getBoolean("auto_connect_enabled", true)
+        set(v) = p.edit { putBoolean("auto_connect_enabled", v) }
+
     var forwardCalls: Boolean
         get() = p.getBoolean("forward_calls", true)
         set(v) = p.edit { putBoolean("forward_calls", v) }
@@ -82,6 +92,33 @@ class Prefs(context: Context) {
     var profileUpdatedAt: Long
         get() = p.getLong("profile_updated_at", 0)
         set(v) = p.edit { putLong("profile_updated_at", v) }
+
+    fun loadFuelCalibration(): FuelEstimator.CalibrationState = FuelEstimator.CalibrationState(
+        factor = p.getString("fuel_cal_factor", null)?.toDoubleOrNull()
+            ?.coerceIn(FuelEstimator.MIN_CAL_FACTOR, FuelEstimator.MAX_CAL_FACTOR) ?: 1.0,
+        verifiedDrops = p.getInt("fuel_cal_drops", 0),
+        anchorBars = p.getInt("fuel_anchor_bars", -1),
+        anchorRawModelFuelL = p.getString("fuel_anchor_raw_l", null)?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0,
+        anchorDistanceKm = p.getString("fuel_anchor_dist_km", null)?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0,
+        lastStatus = runCatching {
+            FuelEstimator.VerifyStatus.valueOf(p.getString("fuel_verify_status", null) ?: "NONE")
+        }.getOrDefault(FuelEstimator.VerifyStatus.NONE),
+        lastErrorPct = p.getString("fuel_verify_err_pct", null)?.toDoubleOrNull() ?: 0.0,
+        lastVerifiedAt = p.getLong("fuel_verified_at", 0L),
+    )
+
+    fun saveFuelCalibration(cal: FuelEstimator.CalibrationState) = p.edit {
+        putString("fuel_cal_factor", cal.factor.toString())
+        putInt("fuel_cal_drops", cal.verifiedDrops)
+        putInt("fuel_anchor_bars", cal.anchorBars)
+        putString("fuel_anchor_raw_l", cal.anchorRawModelFuelL.toString())
+        putString("fuel_anchor_dist_km", cal.anchorDistanceKm.toString())
+        putString("fuel_verify_status", cal.lastStatus.name)
+        putString("fuel_verify_err_pct", cal.lastErrorPct.toString())
+        putLong("fuel_verified_at", cal.lastVerifiedAt)
+    }
+
+    fun resetFuelCalibration() = saveFuelCalibration(FuelEstimator.CalibrationState())
 
     fun touchProfile() {
         profileUpdatedAt = System.currentTimeMillis()

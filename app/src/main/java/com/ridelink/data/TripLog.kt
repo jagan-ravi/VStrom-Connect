@@ -27,6 +27,8 @@ data class Trip(
     val isDemo: Boolean = false,
     val updatedAt: Long = endedAt,
     val deleted: Boolean = false,
+    val fuelEstimated: Boolean = false,
+    val fuelSource: String = "",
 ) {
     val durationMs: Long get() = (endedAt - startedAt).coerceAtLeast(0L)
     val economy: Double? get() = if (fuelUsed > 0.01 && distanceKm > 0.05) distanceKm / fuelUsed else null
@@ -118,7 +120,7 @@ object RangeCalculator {
         recentTripSamples: List<RideStore.Sample> = emptyList(),
     ): RangeEstimate? {
         if (fuelBars < 0) return null
-        val litres = (fuelBars.coerceIn(0, 6) / 6.0) * TANK_LITRES
+        val litres = FuelEstimator.estimateTankLitres(fuelBars)
         val liveLast1Km = last1KmMileage(liveSamples)
         val recentLast1Km = if (liveLast1Km == null) last1KmMileage(recentTripSamples) else null
         val (mileage, isBaseline, sourceLabel) = when {
@@ -390,6 +392,8 @@ class TripLog(context: Context) {
                         .put("isDemo", t.isDemo)
                         .put("updatedAt", t.updatedAt)
                         .put("deleted", t.deleted)
+                        .put("fuelEstimated", t.fuelEstimated)
+                        .put("fuelSource", t.fuelSource)
                 )
             }
             file.writeText(arr.toString())
@@ -433,6 +437,8 @@ class TripLog(context: Context) {
                 isDemo = o.optBoolean("isDemo", false),
                 updatedAt = o.optLong("updatedAt", end),
                 deleted = o.optBoolean("deleted", false),
+                fuelEstimated = o.optBoolean("fuelEstimated", false),
+                fuelSource = o.optString("fuelSource", ""),
             )
         }
 
