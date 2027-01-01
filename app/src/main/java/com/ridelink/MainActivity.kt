@@ -18,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import com.ridelink.ble.CompanionHelper
 import com.ridelink.cloud.FirebaseSyncManager
 import com.ridelink.ui.DashboardScreen
 import com.ridelink.ui.ServiceScreen
@@ -35,6 +36,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         FirebaseSyncManager.get(this)
+        CompanionHelper.syncObservation(this)
         if (BuildConfig.DEBUG) DemoData.seedIfEmpty(this)
         permissions.launch(
             arrayOf(

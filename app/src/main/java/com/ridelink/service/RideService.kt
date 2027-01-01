@@ -7,6 +7,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -24,7 +25,12 @@ import android.telephony.TelephonyManager
 import com.ridelink.MainActivity
 import com.ridelink.R
 import com.ridelink.ble.ClusterLink
+import com.ridelink.ble.CompanionHelper
+import com.ridelink.ble.ReconnectPolicy
 import com.ridelink.cloud.FirebaseSyncManager
+import com.ridelink.data.FuelEstimator
+import com.ridelink.data.FuelRefillEvent
+import com.ridelink.data.FuelRefillStore
 import com.ridelink.data.MaintenanceStore
 import com.ridelink.data.Prefs
 import com.ridelink.data.RideStore
@@ -53,6 +59,7 @@ class RideService : Service(), ClusterLink.Listener {
     private lateinit var prefs: Prefs
     private lateinit var trips: TripLog
     private lateinit var maintenance: MaintenanceStore
+    private lateinit var refills: FuelRefillStore
     private lateinit var syncManager: FirebaseSyncManager
     private var link: ClusterLink? = null
     private var heartbeat: Job? = null
@@ -63,6 +70,8 @@ class RideService : Service(), ClusterLink.Listener {
     private var tts: TextToSpeech? = null
     private var lowFuelWarned = false
     private var lastConsumption: Int? = null
+    private var fuelSession = FuelEstimator.SessionState()
+    private var usedEstimatedFuel = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -71,10 +80,13 @@ class RideService : Service(), ClusterLink.Listener {
         prefs = Prefs(this)
         trips = TripLog(this)
         maintenance = MaintenanceStore.get(this)
+        refills = FuelRefillStore.get(this)
         syncManager = FirebaseSyncManager.get(this)
+        fuelSession = FuelEstimator.SessionState(calibration = prefs.loadFuelCalibration())
         createChannels()
         checkServiceAlerts(prefs.lastOdometerKm)
         registerReceiver(callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
+        registerReceiver(bluetoothStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
         scope.launch { RideStore.phoneEvents.collect(::forward) }
         scope.launch {
             RideStore.navigation.collect { nav -> onNavigation(nav) }
@@ -89,6 +101,15 @@ class RideService : Service(), ClusterLink.Listener {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_PRESENCE_LOST) {
+            if (link == null) {
+                stopping = true
+                shutdown()
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            return if (CompanionHelper.isObservingActive(this)) START_NOT_STICKY else START_STICKY
+        }
         startForeground(1, ongoing("Connecting…"), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         stopping = false
         if (intent?.action == ACTION_RECONNECT) {
@@ -99,7 +120,8 @@ class RideService : Service(), ClusterLink.Listener {
             attempt = 0
         }
         if (link == null) connect()
-        return START_STICKY
+        // When OS presence observation is active, let CompanionDeviceService wake us instead of START_STICKY.
+        return if (CompanionHelper.isObservingActive(this)) START_NOT_STICKY else START_STICKY
     }
 
     @SuppressLint("MissingPermission")
@@ -108,7 +130,9 @@ class RideService : Service(), ClusterLink.Listener {
         val name = prefs.deviceName ?: address
         val adapter = getSystemService(BluetoothManager::class.java).adapter
         if (adapter?.isEnabled != true) {
-            scheduleReconnect(name)
+            stopping = true
+            shutdown()
+            stopSelf()
             return
         }
         RideStore.setLink(if (attempt == 0) RideStore.Link.Connecting(name) else RideStore.Link.Reconnecting(name, attempt))
@@ -117,11 +141,25 @@ class RideService : Service(), ClusterLink.Listener {
 
     private fun scheduleReconnect(name: String) {
         if (stopping) return
-        attempt++
+        val adapter = getSystemService(BluetoothManager::class.java).adapter
+        val nextAttempt = attempt + 1
+        val managed = CompanionHelper.isObservingActive(this)
+        val delayMs = ReconnectPolicy.nextDelayMs(nextAttempt, autoConnectManaged = managed, bluetoothOn = adapter?.isEnabled == true)
+        if (delayMs == null) {
+            stopping = true
+            shutdown()
+            stopSelf()
+            return
+        }
+        attempt = nextAttempt
         RideStore.setLink(RideStore.Link.Reconnecting(name, attempt))
+        notifyOngoing(
+            if (managed) "Disconnected — retrying ($attempt/${ReconnectPolicy.GRACE_DELAYS_MS.size})"
+            else "Disconnected — retrying"
+        )
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            delay((attempt * 2000L).coerceAtMost(30_000L))
+            delay(delayMs)
             connect()
         }
     }
@@ -151,13 +189,56 @@ class RideService : Service(), ClusterLink.Listener {
                 RideStore.log(false, bytes, "cluster")
                 val s = p.status
                 val rawCons = s.consumptionRaw
+                val nowMs = System.currentTimeMillis()
                 val delta = if (rawCons != null) {
                     val prev = lastConsumption
                     lastConsumption = rawCons
+                    usedEstimatedFuel = false
                     if (prev != null && rawCons != prev) Protocol.consumptionUnits(rawCons) else 0.0
                 } else {
                     lastConsumption = null
-                    0.0
+                    usedEstimatedFuel = true
+                    val step = FuelEstimator.stepFrameDetailed(
+                        state = fuelSession,
+                        speedKmh = s.speedKmh,
+                        engineTempC = s.engineTempC,
+                        fuelBars = s.fuelBars,
+                        nowMs = nowMs,
+                    )
+                    val nextSession = step.state
+                    val estDelta = step.calibratedFuelDeltaL
+                    val prevCal = fuelSession.calibration
+                    val nextCal = nextSession.calibration
+                    step.refill?.let { rf ->
+                        refills.add(
+                            FuelRefillEvent(
+                                timestamp = rf.timestamp,
+                                odometerKm = if (s.odometerKm > 0) s.odometerKm else prefs.lastOdometerKm,
+                                barsBefore = rf.barsBefore,
+                                barsAfter = rf.barsAfter,
+                                estimatedLitresAdded = rf.estimatedLitresAdded,
+                                distanceSincePrevAnchorKm = rf.distanceSincePrevAnchorKm,
+                                estimatedFuelSincePrevAnchorL = rf.estimatedFuelSincePrevAnchorL,
+                                isFullTank = rf.isFullTank,
+                                autoDetected = true,
+                            )
+                        )
+                        val note = "refill detected: ${rf.barsBefore}→${rf.barsAfter} bars (~${"%.1f".format(Locale.US, rf.estimatedLitresAdded)} L est.)"
+                        RideStore.log(false, bytes, note)
+                        alert("Fuel refill: ${rf.barsBefore}→${rf.barsAfter} bars (~${"%.1f".format(Locale.US, rf.estimatedLitresAdded)} L est.)", CH_MAINTENANCE, speakAlert = false)
+                    }
+                    if (nextCal.verifiedDrops != prevCal.verifiedDrops || nextCal.lastStatus != prevCal.lastStatus || step.refill != null) {
+                        prefs.saveFuelCalibration(nextCal)
+                        if (step.refill == null) {
+                            RideStore.log(
+                                false,
+                                bytes,
+                                "fuel verify: ${nextCal.lastStatus.label} (${"%.2f".format(Locale.US, nextCal.factor)}x, ${"%+.1f".format(Locale.US, nextCal.lastErrorPct)}%)",
+                            )
+                        }
+                    }
+                    fuelSession = nextSession
+                    estDelta
                 }
                 RideStore.onStatus(s, delta)
                 if (s.odometerKm > 0) prefs.lastOdometerKm = s.odometerKm
@@ -175,8 +256,9 @@ class RideService : Service(), ClusterLink.Listener {
         link = null
         lastConsumption = null
         saveRide()
+        fuelSession = FuelEstimator.SessionState(calibration = prefs.loadFuelCalibration())
+        usedEstimatedFuel = false
         saveParkedLocation()
-        notifyOngoing("Disconnected — retrying")
         scheduleReconnect(prefs.deviceName ?: "Cluster")
     }
 
@@ -320,6 +402,15 @@ class RideService : Service(), ClusterLink.Listener {
         val tripADelta = last.tripAKm - ride.startTripAKm
         val odoDelta = (last.odometerKm - ride.startOdometerKm).coerceAtLeast(0).toDouble()
         val distanceKm = if (tripADelta >= 0.0 && tripADelta <= odoDelta + 2.0) tripADelta else odoDelta
+        val (finalFuel, fuelEst, fuelSource) = if (usedEstimatedFuel) {
+            val result = FuelEstimator.finishTrip(fuelSession, distanceKm)
+            prefs.saveFuelCalibration(result.calibration)
+            Triple(result.fuelLitres, true, result.sourceLabel)
+        } else {
+            Triple(ride.fuelUsed, false, "cluster")
+        }
+        fuelSession = FuelEstimator.SessionState(calibration = prefs.loadFuelCalibration())
+        usedEstimatedFuel = false
         trips.saveSamples(ride.startedAt, samples)
         trips.add(
             Trip(
@@ -331,8 +422,10 @@ class RideService : Service(), ClusterLink.Listener {
                 distanceKm = distanceKm,
                 maxSpeedKmh = ride.maxSpeedKmh,
                 avgSpeedKmh = ride.avgSpeedKmh,
-                fuelUsed = ride.fuelUsed,
+                fuelUsed = finalFuel,
                 updatedAt = endTime,
+                fuelEstimated = fuelEst,
+                fuelSource = fuelSource,
             )
         )
         syncManager.scheduleSync()
@@ -355,6 +448,18 @@ class RideService : Service(), ClusterLink.Listener {
     private var lastCallState = TelephonyManager.EXTRA_STATE_IDLE
     private var lastCaller = ""
     private var missedCount = 0
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_TURNING_OFF || state == BluetoothAdapter.STATE_OFF) {
+                stopping = true
+                shutdown()
+                stopSelf()
+            }
+        }
+    }
 
     private val callReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -431,6 +536,7 @@ class RideService : Service(), ClusterLink.Listener {
         stopping = true
         shutdown()
         runCatching { unregisterReceiver(callReceiver) }
+        runCatching { unregisterReceiver(bluetoothStateReceiver) }
         tts?.shutdown()
         scope.cancel()
         super.onDestroy()
@@ -439,6 +545,8 @@ class RideService : Service(), ClusterLink.Listener {
     companion object {
         const val ACTION_STOP = "com.ridelink.STOP"
         const val ACTION_RECONNECT = "com.ridelink.RECONNECT"
+        const val ACTION_START_PRESENCE = "com.ridelink.START_PRESENCE"
+        const val ACTION_PRESENCE_LOST = "com.ridelink.PRESENCE_LOST"
         private const val CH_ONGOING = "ongoing"
         private const val CH_ALERT = "alerts"
         private const val CH_SERVICE = "service_alerts"
@@ -446,6 +554,16 @@ class RideService : Service(), ClusterLink.Listener {
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, RideService::class.java))
+        }
+
+        /** Started by CompanionPresenceService when Android OS detects the bike nearby. */
+        fun startFromPresence(context: Context) {
+            context.startForegroundService(Intent(context, RideService::class.java).setAction(ACTION_START_PRESENCE))
+        }
+
+        /** Lets a reconnecting service stop immediately when Android OS confirms the bike left. */
+        fun notifyPresenceLost(context: Context) {
+            context.startService(Intent(context, RideService::class.java).setAction(ACTION_PRESENCE_LOST))
         }
 
         /** Drops any current link and connects to the device saved in Prefs. */
